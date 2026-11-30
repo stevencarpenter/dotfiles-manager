@@ -4370,6 +4370,70 @@ fn a_leaf_that_changes_just_before_a_primitive_acts_is_refused_and_left_alone() 
     assert!(leftovers(&s.h.0).is_empty());
 }
 
+/// A merge that changes the live file.
+struct ChangingMerge;
+
+impl Generator for ChangingMerge {
+    fn supports(&self, _: &Operation) -> bool {
+        false
+    }
+    fn generate(&self, _: &Operation, _: &GeneratorInputs) -> Result<Vec<u8>, Refusal> {
+        Err(Refusal::new(Code::GeneratorUnavailable, "none"))
+    }
+    fn merges(&self, _: &Operation) -> bool {
+        true
+    }
+    fn merge(&self, op: &Operation, i: &GeneratorInputs) -> Result<Merged, Refusal> {
+        Ok(Merged {
+            bytes: b"{\"a\":2}\n".to_vec(),
+            changed: true,
+            ..Unchanged.merge(op, i)?
+        })
+    }
+}
+
+#[test]
+fn an_unconfirmed_merge_stops_its_run_and_offers_only_resolve_as_failed() {
+    let s = setup();
+    let mut p = merge_plan(&s);
+    let mut later = p.operations[0].clone();
+    later.id = "x@s2".into();
+    later.journal_id = jid(2);
+    p.operations.push(later);
+    let rep = go_with(
+        &s,
+        &p,
+        &ChangingMerge,
+        &none(),
+        &Fail::at("file-after-rename", Inject::Error),
+    );
+    assert_eq!(rep.operations[0].status, Status::Unknown);
+    assert_eq!(rep.stopped.unwrap().code, Code::IoUnconfirmed);
+    assert_eq!(
+        rep.operations[1].status,
+        Status::NotStarted,
+        "a later operation on the unknown path never runs in the same run"
+    );
+    let rep = go(
+        &s,
+        &merge_plan_of(&s, Action::UpdateFile, false),
+        &ChangingMerge,
+        &none(),
+    );
+    assert_eq!(rep.operations[0].status, Status::Blocked);
+    let stopped = rep.stopped.unwrap();
+    assert_eq!(stopped.code, Code::OpInterrupted);
+    assert!(
+        stopped.detail.contains("--as failed") && !stopped.detail.contains("--as done"),
+        "{}",
+        stopped.detail
+    );
+    assert_eq!(
+        fs::read_to_string(s.h.0.join("settings.json")).unwrap(),
+        "{\"a\":2}\n"
+    );
+}
+
 // ---- a merge that crashed with only its intent (A1t) ---------------------------------------
 
 #[test]

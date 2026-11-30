@@ -923,6 +923,8 @@ impl Exec<'_, '_> {
     /// is `unknown`, its path is blocked for the rest of the run, and it is not a plain failure.
     fn after_intent(&mut self, e: Refusal, id: &str, abs: &str) -> Ended {
         if e.code == Code::IoUnconfirmed {
+            // No later operation of this run reads `done_refused`: an unknown outcome stops
+            // every further change, and the next run takes it from the settled journal.
             let open = OpenPath {
                 id: id.into(),
                 done_refused: None,
