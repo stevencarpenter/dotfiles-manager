@@ -5487,6 +5487,36 @@ fn a_refused_sync_runs_no_updater() {
     assert_eq!(u.log(), "");
 }
 
+/// docs/upgrade.md, "In sync" rule 3: a scope that fails after publication fails the run, and
+/// no updater runs.
+#[test]
+fn a_scope_that_fails_after_publication_runs_no_updater() {
+    let u = Up::new(r#"["claude"]"#);
+    fs::write(u.fake.path().join("bin/brew"), common::providers::FAKE_BREW).unwrap();
+    fs::write(u.fake.path().join("fail"), "").unwrap();
+    put(
+        &u.fx.upstream.seed,
+        "base/modules/extra/module.toml",
+        &format!(
+            "{}\n[[resources]]\nid = \"atuin\"\nkind = \"package\"\nadapter = \"homebrew/v1\"\n[resources.value]\nname = \"atuin\"\nupdate_policy = \"rolling\"\ndowngrade = \"forbid\"\n",
+            common::EXTRA
+        ),
+    );
+    u.fx.upstream.push("declare a package");
+    let o = u.sync(&[]);
+    let s = stdout(&o);
+    assert_eq!(code(&o), 1, "{s}\n{}", stderr(&o));
+    assert!(s.contains("  packages: failed"), "{s}");
+    let brew = fs::read_to_string(u.fake.path().join("log")).unwrap_or_default();
+    assert!(brew.contains("brew install"), "{brew}");
+    assert_eq!(u.log(), "");
+    assert!(
+        u.fx.receipt_docs()
+            .iter()
+            .all(|r| r["command"] != "upgrade" && r["command"] != "upgrade-step")
+    );
+}
+
 #[test]
 fn a_stale_digest_runs_no_updater() {
     let u = Up::new(r#"["claude"]"#);
