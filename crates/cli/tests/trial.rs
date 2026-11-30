@@ -1980,3 +1980,60 @@ fn purge_keeps_a_rolled_package_that_pre_existed_or_another_trial_uses() {
     assert!(!fx.log().contains("uninstall"), "{}", fx.log());
     assert!(fx.cellar("atuin").join("1.1.0").exists());
 }
+
+#[test]
+fn doctor_names_the_trial_or_purge_fix_for_an_intent_that_no_apply_settles() {
+    let fx = Fx::new();
+    let o = fx.trial(&["atuin", "--provider", BREW, "--preview"]);
+    let digest = digest_of(&o);
+    let o = fx
+        .cmd(
+            &[("DFM_FAILPOINT", "trial-after-intent:abort")],
+            &["trial", "atuin", "--provider", BREW, "--yes-plan", &digest],
+        )
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o.stdout));
+    // A script trial run and a purge uninstall leave the same pathless intent.
+    let path = fx.state().join("journal.jsonl");
+    let install = fx.journal().remove(0);
+    let mut journal = fs::read_to_string(&path).unwrap();
+    for (op, id) in [("trial-script", "trial-1-2"), ("uninstall", "purge-1-2-1")] {
+        let mut e = install.clone();
+        e["op"] = op.into();
+        e["op_id"] = id.into();
+        journal.push_str(&format!("{e}\n"));
+    }
+    fs::write(&path, journal).unwrap();
+    let o = fx.run(&["doctor", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("{e}\n{}\n{}", text(&o.stdout), stderr(&o)));
+    let fix = |op: &str| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["kind"] == "intent"
+                    && r["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("operation {op} of run"))
+            })
+            .unwrap_or_else(|| panic!("no intent row for {op}: {v:#}"))["fix"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for op in ["install", "trial-script", "uninstall"] {
+        let f = fix(op);
+        assert!(!f.contains("run apply"), "{op}: {f}");
+        assert!(f.contains("dfm state resolve '"), "{op}: {f}");
+        assert!(f.contains("--as failed"), "{op}: {f}");
+    }
+    assert!(fix("install").contains("dfm purge trial-atuin"));
+    assert!(fix("uninstall").contains("Run `dfm purge trial-atuin` again"));
+    // The purge the fix names runs beside the open entries.
+    let o = fx.purge(&["trial-atuin", "--preview"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+}

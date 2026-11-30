@@ -802,6 +802,8 @@ fn journal_rows(store: &Store, rows: &mut Vec<Row>) -> Vec<String> {
             ),
             &if e.op == "trial-adopt" {
                 adopt_fix(e)
+            } else if let Some(fix) = pathless_fix(e) {
+                fix
             } else {
                 "Wait for a running apply to finish, then run apply. An apply that holds the lock reports E_LOCKED. Doctor never settles or replays.".to_string()
             },
@@ -827,6 +829,8 @@ fn journal_rows(store: &Store, rows: &mut Vec<Row>) -> Vec<String> {
             ),
             &if u.unknown.op == "trial-adopt" {
                 adopt_fix(u.intent.unwrap_or(u.unknown))
+            } else if let Some(fix) = pathless_fix(u.intent.unwrap_or(u.unknown)) {
+                fix
             } else {
                 let q = id.replace('\'', "'\\''");
                 let how = match dfm_engine::recover::done_refused(&u) {
@@ -857,6 +861,35 @@ fn adopt_fix(e: &JournalEntry) -> String {
         e.resource,
         e.op_id.replace('\'', "'\\''")
     )
+}
+
+/// The fix for an open or unknown entry of a trial install, a script trial run or a purge
+/// uninstall (docs/trial.md, docs/purge.md). Its intent names no path, so neither apply nor
+/// recovery settles it. `None` for any other entry.
+fn pathless_fix(e: &JournalEntry) -> Option<String> {
+    let run_of = |prefix: &str| {
+        e.op_id
+            .strip_prefix(prefix)
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+    };
+    let resolve = format!(
+        "dfm state resolve '{}' --as failed",
+        e.op_id.replace('\'', "'\\''")
+    );
+    let trial = &e.resource;
+    let why = "Its intent names no path, so neither apply nor `dfm state recover` settles it.";
+    Some(match e.op.as_str() {
+        "install" if run_of("trial-") => format!(
+            "{why} Check whether the provider installed the package, then run `{resolve}`. To end the trial, run `dfm purge {trial}`: it uninstalls no package without a verified install. Doctor never settles."
+        ),
+        "trial-script" if run_of("trial-") => format!(
+            "{why} Run `{resolve}`. To end the trial, run `dfm purge {trial}`: it retains what the unfinished run created. Doctor never settles."
+        ),
+        "uninstall" if run_of("purge-") => format!(
+            "{why} Run `dfm purge {trial}` again: it decides from the provider's live listing. Then run `{resolve}`. Doctor never settles."
+        ),
+        _ => return None,
+    })
 }
 
 /// Whether `entry` has the staged-name shape of an older build: `.<name>.<pid>.<n>.<nanos>.tmp`
