@@ -84,25 +84,16 @@ enum Step<K = String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PackageKeep {
     Retained(String),
-    Unidentified(VersionBlock),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VersionBlock {
-    Several,
-    Inexact,
+    SeveralVersions,
+    InexactVersion,
 }
 
 impl std::fmt::Display for PackageKeep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Retained(why) => why,
-            Self::Unidentified(VersionBlock::Several) => {
-                "several versions are installed and none is only the trial's"
-            }
-            Self::Unidentified(VersionBlock::Inexact) => {
-                "the provider supplied no exact removable version"
-            }
+            Self::SeveralVersions => "several versions are installed and none is only the trial's",
+            Self::InexactVersion => "the provider supplied no exact removable version",
         })
     }
 }
@@ -187,8 +178,10 @@ impl Decision {
 
     fn version_blocked(&self) -> Option<Refusal> {
         let (adapter, item) = self.package.as_ref()?;
-        let (Step::Keep(why @ PackageKeep::Unidentified(_)), Some(e)) =
-            (&item.step, &item.evidence)
+        let (
+            Step::Keep(why @ (PackageKeep::SeveralVersions | PackageKeep::InexactVersion)),
+            Some(e),
+        ) = (&item.step, &item.evidence)
         else {
             return None;
         };
@@ -319,7 +312,7 @@ impl PackageItem {
         } else if adapter == HOMEBREW {
             match installed.len() {
                 1 => Step::Do,
-                _ => Step::Keep(PackageKeep::Unidentified(VersionBlock::Several)),
+                _ => Step::Keep(PackageKeep::SeveralVersions),
             }
         } else if [version]
             .into_iter()
@@ -328,7 +321,7 @@ impl PackageItem {
         {
             Step::Do
         } else {
-            Step::Keep(PackageKeep::Unidentified(VersionBlock::Inexact))
+            Step::Keep(PackageKeep::InexactVersion)
         };
         Ok(Self {
             name: name.into(),
