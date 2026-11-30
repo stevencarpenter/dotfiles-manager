@@ -1218,7 +1218,44 @@ impl Dir {
     }
 
     /// Clears the held directory and unlinks its name only if it still names that directory.
+    /// The whole tree is checked first: a directory that the removal would refuse part way
+    /// (another owner, writable by group or others, not writable by the owner, a name that is
+    /// not UTF-8) stops it before anything is unlinked.
     pub fn remove_open_tree(&self, sys: &Sys, name: &str, d: &Dir) -> Result<(), Refusal> {
+        d.check_removable(sys)?;
+        self.clear_tree(sys, name, d)
+    }
+
+    fn check_removable(&self, sys: &Sys) -> Result<(), Refusal> {
+        let mode = mode_bits(&rfs::fstat(&self.fd).map_err(|e| sys_err("stat directory", e))?);
+        if mode & 0o200 == 0 {
+            return Err(storage(format!(
+                "{} has mode {mode:o}, so its entries cannot be removed; nothing was removed",
+                self.shown.display()
+            )));
+        }
+        let listing = self.list()?;
+        if listing.odd > 0 {
+            return Err(storage(format!(
+                "{} has an entry that is not UTF-8; it is not removed",
+                self.shown.display()
+            )));
+        }
+        for n in &listing.names {
+            match rfs::statat(&self.fd, n.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) if kind(&st) == FileType::Directory => {
+                    if let Some(c) = self.child(sys, n, false, false)? {
+                        c.check_removable(sys)?;
+                    }
+                }
+                Ok(_) | Err(Errno::NOENT) => {}
+                Err(e) => return Err(sys_err("stat entry", e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_tree(&self, sys: &Sys, name: &str, d: &Dir) -> Result<(), Refusal> {
         let ident = d.ident()?;
         if self.entry_ident(name)? != Some(ident) {
             return Err(storage("the directory to remove was replaced"));
@@ -1232,7 +1269,11 @@ impl Dir {
         }
         for n in &listing.names {
             match rfs::statat(&d.fd, n.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(st) if kind(&st) == FileType::Directory => d.remove_tree(sys, n)?,
+                Ok(st) if kind(&st) == FileType::Directory => {
+                    if let Some(c) = d.child(sys, n, false, false)? {
+                        d.clear_tree(sys, n, &c)?;
+                    }
+                }
                 Ok(_) => rfs::unlinkat(&d.fd, n.as_str(), AtFlags::empty())
                     .map_err(|e| sys_err("remove file", e))?,
                 Err(Errno::NOENT) => {}
@@ -1564,6 +1605,37 @@ mod tests {
         let me = format!("pid {} since", std::process::id());
         assert!(e.detail.contains(&me), "{}", e.detail);
         drop((reader, writer));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_tree_with_a_directory_that_would_be_refused_is_left_whole() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("dfm-remove-tree-{}", std::process::id()));
+        let tree = root.join("tree");
+        std::fs::create_dir_all(tree.join("a")).unwrap();
+        std::fs::write(tree.join("a/file"), "x").unwrap();
+        std::fs::create_dir(tree.join("b")).unwrap();
+        std::fs::write(tree.join("b/file"), "x").unwrap();
+        let sys = Sys {
+            uid: std::fs::metadata(&root).unwrap().uid(),
+        };
+        let dir = Dir::open_plain(&root).unwrap();
+        // `b` sorts after `a`: a removal that checks as it goes empties `a` first.
+        for (mode, why) in [(0o500, "mode 500"), (0o775, "mode 775")] {
+            std::fs::set_permissions(tree.join("b"), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            let e = dir.remove_tree(&sys, "tree").unwrap_err();
+            assert_eq!(e.code, Code::StorageInvalid, "{e}");
+            assert!(e.detail.contains(why), "{}", e.detail);
+            assert!(tree.join("a/file").exists(), "{why}: a was emptied");
+            assert!(tree.join("b/file").exists(), "{why}");
+        }
+        std::fs::set_permissions(tree.join("b"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir.remove_tree(&sys, "tree").unwrap();
+        assert!(!tree.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
