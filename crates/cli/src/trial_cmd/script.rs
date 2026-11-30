@@ -4,6 +4,7 @@ use super::window::{self, Watch};
 use super::{
     Args, Outcome, ScriptArgs, candidates, conclude, data_candidates, observe, print_observed,
 };
+use crate::adapters::script::ADAPTER;
 use crate::apply_cmd::stale;
 use crate::read_fs::read_regular_bounded;
 use crate::sync_cmd::{Git, guarded_checkouts, tracked_status};
@@ -47,9 +48,6 @@ pub(super) const HINT_STARTUP: &str = "note: the script edits shell startup file
 /// How long the script may run before its process group is ended.
 // shortcut: one fixed hour, upgrade when a flag asks for it
 pub(crate) const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
-
-/// The adapter a journal entry or receipt operation of a script trial names.
-const ADAPTER: &str = "script/v1";
 
 /// The largest script dfm fetches, as curl's `--max-filesize` enforces it.
 const MAX_SCRIPT: u64 = 1_048_576;
