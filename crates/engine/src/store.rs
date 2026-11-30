@@ -738,10 +738,7 @@ impl Store {
     fn check_path(&self, path: &str, new_dir: bool) -> Result<(), Refusal> {
         self.resolve_path(path, new_dir).map_err(|e| {
             if e.code == Code::ParentUnsafe {
-                Refusal::new(
-                    Code::StateInvalid,
-                    format!("{path} is outside HOME or overlaps the manager's own paths"),
-                )
+                Refusal::new(Code::StateInvalid, e.detail)
             } else {
                 e
             }
@@ -803,6 +800,21 @@ impl Store {
                     if !base.pop() {
                         return Err(outside());
                     }
+                }
+                // A file or a link loop where a parent directory should be: the path cannot be
+                // checked, as for a parent link that leaves HOME.
+                Err(e)
+                    if matches!(
+                        rustix::io::Errno::from_io_error(&e),
+                        Some(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP)
+                    ) =>
+                {
+                    return Err(Refusal::new(
+                        Code::ParentUnsafe,
+                        format!(
+                            "a parent directory of {path} is not a directory or is a link loop"
+                        ),
+                    ));
                 }
                 Err(e) => return Err(crate::fsys::io("resolve claim parent", &e)),
             }
