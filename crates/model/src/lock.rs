@@ -320,7 +320,7 @@ pub fn git_identity(value: &str, allow_file: bool) -> Result<String, Refusal> {
 /// `origin` with any userinfo (the text between `://` and `@` before the first `/`) replaced by
 /// `[redacted]`. A value without `://` (an SCP form, or a url that git config rewrote) loses
 /// everything before its last `@`.
-fn mask_userinfo(origin: &str) -> String {
+pub fn mask_userinfo(origin: &str) -> String {
     let Some((scheme, rest)) = origin.split_once("://") else {
         return match origin.rfind('@') {
             Some(at) => format!("[redacted]{}", &origin[at..]),

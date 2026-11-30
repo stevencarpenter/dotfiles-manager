@@ -4740,6 +4740,55 @@ fn an_insteadof_rule_of_the_owner_rewrites_the_declared_url_too() {
     assert_eq!(git(&copy, &["rev-parse", "--short", "HEAD"]), after);
 }
 
+/// An owner's `url.*.insteadOf` rule that adds a token keeps the repository: the checkout is not
+/// blocked as another url, and the token reaches neither the output nor a receipt.
+#[test]
+fn a_token_that_an_insteadof_rule_adds_is_never_printed_or_recorded() {
+    let u = Up::new(r#"["checkouts"]"#);
+    let tool = Remote::new(u.fake.path(), "tool");
+    put(&tool.seed, "README", "v1\n");
+    tool.push("v1");
+    let declared = "https://example.invalid/o/tool";
+    // Cloned by hand, with the declared url as its remote: nothing can fetch from it.
+    let copy = u.fx.h("x/tool");
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    git(
+        u.fake.path(),
+        &["clone", "-q", &tool.origin(), copy.to_str().unwrap()],
+    );
+    git(&copy, &["remote", "set-url", "origin", declared]);
+    put(
+        &u.fx.upstream.seed,
+        "base/modules/extra/module.toml",
+        &format!(
+            "{}\n[[resources]]\nid = \"tool\"\nkind = \"package\"\nadapter = \"git-checkout/v1\"\n[resources.value]\nurl = \"{declared}\"\npath = \"x/tool\"\n",
+            common::EXTRA,
+        ),
+    );
+    u.fx.upstream.push("declare the checkout");
+    // Port 9 refuses the connection, so the fetch fails at once and without a network.
+    fs::write(
+        u.fx.h(".gitconfig"),
+        "[url \"https://x-access-token:s3cret-token@127.0.0.1:9/\"]\n\tinsteadOf = https://example.invalid/\n",
+    )
+    .unwrap();
+    let o = u.sync(&[]);
+    let s = stdout(&o);
+    assert_eq!(code(&o), 0, "{s}\n{}", stderr(&o));
+    assert!(!s.contains("s3cret-token"), "{s}");
+    assert!(!stderr(&o).contains("s3cret-token"), "{}", stderr(&o));
+    assert!(!s.contains("not the declared"), "{s}");
+    assert!(s.contains("  failed checkouts"), "{s}");
+    assert!(s.contains(" fetch --quiet "), "{s}");
+    let dir = u.fx.h(".local/state/dotfiles-manager/state/receipts");
+    let receipts: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(receipts.iter().any(|r| r.contains("updater:checkouts")));
+    assert!(receipts.iter().all(|r| !r.contains("s3cret-token")));
+}
+
 /// A HOME directory linked into the bound checkout, as `~/.config/tmux` is on the M5: a declared
 /// checkout below it lands in the bound checkout. Where the checkout's git ignores that path, the
 /// checkout is cloned and pulled; where it does not, it is a note and nothing is pulled.
