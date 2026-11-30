@@ -1272,17 +1272,24 @@ fn uv(mut d: Draft, env: &Env) -> Row {
         Ok(l) => l,
         Err(e) => return d.stop(e),
     };
-    let mut changed = false;
+    let (mut changed, mut gone) = (false, false);
     for (name, v) in &before {
-        if let Some((_, now)) = after.iter().find(|(n, _)| n == name)
-            && now != v
-        {
-            changed = true;
-            d.notes.push(format!("{name} {v} -> {now} upgraded"));
+        match after.iter().find(|(n, _)| n == name) {
+            Some((_, now)) if now != v => {
+                changed = true;
+                d.notes.push(format!("{name} {v} -> {now} upgraded"));
+            }
+            Some(_) => {}
+            None => {
+                gone = true;
+                d.notes
+                    .push(format!("{name}: gone from the list after the upgrade"));
+            }
         }
     }
     match failure {
         Some(e) => d.stop(e),
+        None if gone => d.end(Status::Failed),
         None if changed => d.end(Status::Updated),
         None => d.end(Status::Current),
     }
@@ -1468,7 +1475,7 @@ fn cargo(mut d: Draft, env: &Env) -> Row {
         Ok(l) => l,
         Err(e) => return d.stop(e),
     };
-    let mut changed = false;
+    let (mut changed, mut gone) = (false, false);
     let sha = |src: &Option<String>| {
         src.as_deref()
             .and_then(|s| s.split_once('#'))
@@ -1487,13 +1494,16 @@ fn cargo(mut d: Draft, env: &Env) -> Row {
                     .push(format!("{name} {} -> {}", q(sha(src)), q(sha(src_now))));
             }
             Some(_) => {}
-            None => d
-                .notes
-                .push(format!("{name}: gone from the list after the install")),
+            None => {
+                gone = true;
+                d.notes
+                    .push(format!("{name}: gone from the list after the install"));
+            }
         }
     }
     match failure {
         Some(e) => d.stop(e),
+        None if gone => d.end(Status::Failed),
         None if changed => d.end(Status::Updated),
         None => d.end(Status::Current),
     }
@@ -4359,6 +4369,15 @@ mod tests {
     }
 
     #[test]
+    fn cargo_crate_gone_after_the_install_is_failed() {
+        let t = T::new();
+        t.cargo(CARGO_LIST, &[("sqlx-cli", "")]);
+        let r = run(Updater::Cargo, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_eq!(r.notes, ["sqlx-cli: gone from the list after the install"]);
+    }
+
+    #[test]
     fn a_failing_cargo_git_install_never_shows_the_token_of_its_url() {
         let t = T::new();
         t.cargo(
@@ -4887,6 +4906,19 @@ mod tests {
             r.notes.contains(&"b 2.0 -> 3.0 upgraded".to_string()),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn uv_tool_gone_after_the_upgrade_is_failed() {
+        let t = T::new();
+        t.uv(
+            &[("a", "directory = \"/x/a\""), ("b", "directory = \"/x/b\"")],
+            UV_LIST,
+            "a v1.0\n- a\n",
+        );
+        let r = run(Updater::Uv, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_eq!(r.notes, ["b: gone from the list after the upgrade"]);
     }
 
     #[test]
