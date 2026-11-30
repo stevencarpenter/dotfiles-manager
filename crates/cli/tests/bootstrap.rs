@@ -804,9 +804,11 @@ fn minimal_toolchain(dest: &Path) -> String {
     version
 }
 
-/// Copies the repository working tree, skipping build output and tool caches.
+/// Copies the regular files of the repository working tree, skipping build output and tool
+/// caches. A socket or FIFO that a local tool left in the tree (such as a code index daemon's
+/// socket) cannot be copied, so only regular files and directories are copied.
 fn copy_repo(from: &Path, to: &Path) {
-    const SKIP: [&str; 8] = [
+    const SKIP: [&str; 12] = [
         ".git",
         "target",
         ".venv",
@@ -815,6 +817,10 @@ fn copy_repo(from: &Path, to: &Path) {
         ".lavish",
         ".idea",
         ".pi",
+        ".codegraph",
+        ".claude",
+        ".superpowers",
+        ".audit",
     ];
     fs::create_dir_all(to).unwrap();
     for e in fs::read_dir(from).unwrap() {
@@ -826,7 +832,7 @@ fn copy_repo(from: &Path, to: &Path) {
         }
         if ty.is_dir() {
             copy_repo(&e.path(), &to.join(&name));
-        } else {
+        } else if ty.is_file() {
             fs::copy(e.path(), to.join(&name)).unwrap();
         }
     }
