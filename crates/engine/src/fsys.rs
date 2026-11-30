@@ -1390,6 +1390,8 @@ impl Lock {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
+                // The note names the last writer. When the shared lock is free, only readers
+                // hold the lock and that writer may be long gone, so the note is not read.
                 let detail = if file.try_lock_shared().is_ok() {
                     "another command holds the manager lock or has just released it; no writer holds it now".to_string()
                 } else {

@@ -2786,6 +2786,8 @@ fn upgrade(
                 s.spawn(move || {
                     let clock = Instant::now();
                     let started_at = updater::now();
+                    // Every step that can panic stays inside: the coordinator holds a sender, so
+                    // a worker that ended without its row would leave recv waiting forever.
                     let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         seam.adopt();
                         updater::run(u, env)
@@ -2813,6 +2815,8 @@ fn upgrade(
             };
             let u = updaters[i];
             let stopped = dfm_engine::signal::requested().is_some();
+            // A blocked row is compared too: an updater can end blocked after its commands ran.
+            // After a stop the runner starts no command, git included, so nothing is compared.
             if stopped {
                 guard.since.remove(&i);
             } else {

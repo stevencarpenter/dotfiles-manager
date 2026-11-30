@@ -176,6 +176,8 @@ pub(crate) fn settle_all(
                 .iter()
                 .any(|r| r.resource == resource))
     };
+    // Ownership is settled before an update, replacement, takeover or removal is closed, so a
+    // failed ledger write leaves the intent open for the next recovery.
     for i in unfinished(&store.read_journal_lenient()?) {
         if !matches!(
             i.op.as_str(),
@@ -386,6 +388,9 @@ pub(crate) fn close_done(
         (Some(out), Some(live)) => finished_output(e, out, live),
         _ => None,
     };
+    // An update or replace already owns its path under the old fingerprint, and a takeover
+    // (`adopt-file`) was approved to own what it made. The ledger moves before the `done` entry,
+    // so a crash leaves no terminal entry and the next run repairs it.
     if let Some(owned) = &finished
         && e.class == Class::Normal
         && match e.op.as_str() {

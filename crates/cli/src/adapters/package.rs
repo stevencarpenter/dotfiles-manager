@@ -1644,6 +1644,7 @@ pub fn trial_versions(
     Ok(versions)
 }
 
+/// Requires a leading digit: `mise uninstall <tool>@<version>` must name one installed version.
 pub fn exact_mise_version(version: &str) -> bool {
     version.as_bytes().first().is_some_and(u8::is_ascii_digit)
         && version
