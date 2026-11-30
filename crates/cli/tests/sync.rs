@@ -5715,6 +5715,37 @@ fn wait_for_step(u: &Up, name: &str) {
     }
 }
 
+/// docs/upgrade.md, "In sync" rule 10: an error of the step starts no more updaters, records the
+/// running ones and fails the step. side-channels conflicts with every updater, so it would
+/// start only after claude and codex.
+#[test]
+fn an_upgrade_step_error_starts_no_more_updaters_and_records_the_running_ones() {
+    let u = Up::new(r#"["claude", "codex", "side-channels"]"#);
+    gated_codex(&u);
+    let child = u
+        .command_env(&[("DFM_FAILPOINT", "sync-after-upgrade-step:error")], &[])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_step(&u, "claude");
+    fs::write(u.st("release"), "").unwrap();
+    let o = child.wait_with_output().unwrap();
+    let s = stdout(&o);
+    assert_ne!(code(&o), 0, "{s}");
+    assert!(s.contains("  upgrade: failed (E_IO_FAILED)"), "{s}");
+    let steps: Vec<String> =
+        u.fx.receipt_docs()
+            .into_iter()
+            .filter(|r| r["command"] == "upgrade-step")
+            .map(|r| r["operations"][0]["resource"].as_str().unwrap().to_string())
+            .collect();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert!(steps.contains(&"updater:codex".to_string()), "{steps:?}");
+    assert!(!s.contains("side-channels ("), "{s}");
+    assert!(u.upgrade_receipts().is_empty());
+}
+
 /// A receipt that cannot be written halts the step; the warning of a row recorded before it
 /// still ends the output.
 #[test]
