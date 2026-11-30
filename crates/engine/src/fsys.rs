@@ -1390,10 +1390,10 @@ impl Lock {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                // The note names the last writer. When only readers hold the lock (a shared
-                // lock is free), that writer may be long gone.
+                // The note names the last writer. When a shared lock is free, no writer holds
+                // the lock now: readers hold it, or the writer ended after the first try.
                 let detail = if file.try_lock_shared().is_ok() {
-                    "another command holds the manager lock to read the state".to_string()
+                    "another command holds the manager lock or has just released it; no writer holds it now".to_string()
                 } else {
                     let mut holder = String::new();
                     let _ = file.read_to_string(&mut holder);
@@ -1597,7 +1597,12 @@ mod tests {
         let reader = Lock::probe(&sys, &dir, "read").unwrap().unwrap();
         let e = Lock::acquire(&sys, &dir, "read").unwrap_err();
         assert_eq!(e.code, Code::Locked);
-        assert!(e.detail.contains("to read the state"), "{}", e.detail);
+        assert!(
+            e.detail
+                .contains("or has just released it; no writer holds it now"),
+            "{}",
+            e.detail
+        );
         assert!(!e.detail.contains("99999"), "{}", e.detail);
         let writer = Lock::acquire(&sys, &dir, "write").unwrap();
         let e = Lock::acquire(&sys, &dir, "write").unwrap_err();
