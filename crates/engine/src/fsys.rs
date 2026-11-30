@@ -1349,12 +1349,16 @@ impl Lock {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                let mut holder = String::new();
-                let _ = file.read_to_string(&mut holder);
-                return Err(Refusal::new(
-                    Code::Locked,
-                    format!("another command holds the manager lock ({})", holder.trim()),
-                ));
+                // The note names the last writer. When only readers hold the lock (a shared
+                // lock is free), that writer may be long gone.
+                let detail = if file.try_lock_shared().is_ok() {
+                    "another command holds the manager lock to read the state".to_string()
+                } else {
+                    let mut holder = String::new();
+                    let _ = file.read_to_string(&mut holder);
+                    format!("another command holds the manager lock ({})", holder.trim())
+                };
+                return Err(Refusal::new(Code::Locked, detail));
             }
             Err(TryLockError::Error(e)) => return Err(io("lock", &e)),
         }
@@ -1529,6 +1533,38 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.code, Code::Locked);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_locked_writer_names_the_writer_but_not_a_stale_note_under_a_reader() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("dfm-lock-holder-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o600);
+        // Two lock files: a test that starts a child meanwhile can hold a copy of a released
+        // lock until the child execs, so no file is locked again after a release.
+        for name in ["read", "write"] {
+            std::fs::write(root.join(name), "pid 99999 since 1\n").unwrap();
+            std::fs::set_permissions(root.join(name), mode.clone()).unwrap();
+        }
+        let sys = Sys {
+            uid: std::fs::metadata(&root).unwrap().uid(),
+        };
+        let dir = Dir::open_plain(&root).unwrap();
+        let reader = Lock::probe(&sys, &dir, "read").unwrap().unwrap();
+        let e = Lock::acquire(&sys, &dir, "read").unwrap_err();
+        assert_eq!(e.code, Code::Locked);
+        assert!(e.detail.contains("to read the state"), "{}", e.detail);
+        assert!(!e.detail.contains("99999"), "{}", e.detail);
+        let writer = Lock::acquire(&sys, &dir, "write").unwrap();
+        let e = Lock::acquire(&sys, &dir, "write").unwrap_err();
+        assert_eq!(e.code, Code::Locked);
+        let me = format!("pid {} since", std::process::id());
+        assert!(e.detail.contains(&me), "{}", e.detail);
+        drop((reader, writer));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A writer that accepts a few bytes and then fails, like a full disk.
