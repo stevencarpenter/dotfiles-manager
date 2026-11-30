@@ -355,4 +355,4 @@ These are review questions, not implicit permission to modify deployed configura
 
 ### Built
 
-The section 7 table maps each workflow to its shipped command. Built: `bind`, `binding`, `state`, `explain`, `plan`, `doctor` and `status` (files, state, trials, and package and service probes), `apply`, `secrets`, `packages` (with `--update` for rolling mise and uv tools), `services`, `trial`, `adopt`, `purge`, `sync` (configuration scope), `self-update` and `self-check`. `update` is `sync`'s upgrade step (DFM-85), not a command. [README.md](README.md) links the notes for each command.
+The section 7 table maps each workflow to its shipped command. Built: `bind`, `binding`, `state`, `explain`, `plan`, `doctor` and `status` (files, state, trials, and package and service probes), `apply`, `secrets`, `packages` (with `--update` for rolling mise and uv tools), `services`, `trial`, `adopt`, `purge`, `sync` (four scopes, then the declared updaters), `self-update`, `self-check` and `completions`. `update` is `sync`'s upgrade step (DFM-85), not a command. [README.md](README.md) links the notes for each command.
