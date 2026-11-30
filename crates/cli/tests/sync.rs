@@ -206,8 +206,16 @@ impl Fx {
         let Ok(dir) = fs::read_dir(self.h(".local/state/dotfiles-manager/state/receipts")) else {
             return Vec::new();
         };
+        // A receipt is written to a hidden temporary name first and then renamed, so a poll
+        // while a run writes can list a partial temporary file, or one that is gone by the read.
         let mut v: Vec<serde_json::Value> = dir
-            .map(|e| serde_json::from_slice(&fs::read(e.unwrap().path()).unwrap()).unwrap())
+            .map(|e| e.unwrap())
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_map(|e| match fs::read(e.path()) {
+                Ok(b) => Some(serde_json::from_slice(&b).unwrap()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("{e}"),
+            })
             .collect();
         v.sort_by_key(|r| r["started_at"].as_str().unwrap().to_string());
         v
