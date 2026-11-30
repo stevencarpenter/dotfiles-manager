@@ -4228,7 +4228,9 @@ fn a_withheld_operation_does_not_count_in_the_combined_journal_check() {
 
 /// `brew` for the upgrade step: nothing outdated unless a marker says so, and `list` prints the
 /// `list-<name>` marker. With `outdated-codex`, the cask codex is outdated and its upgrade
-/// writes `codex 0.165.0` to `list-codex`; any other upgrade hangs.
+/// writes `codex 0.165.0` to `list-codex`; any other upgrade hangs. With `park`, the upgrade
+/// creates `git-broken`, as an upgrade of git would break it, waits for `release`, then removes
+/// `git-broken` unless `git-stays-broken` exists.
 const UPGRADE_BREW: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 here=$(dirname "$0")
@@ -4246,6 +4248,12 @@ case "$1" in
       echo '{"formulae":[],"casks":[]}'
     fi ;;
   upgrade)
+    if [ -e "$here/../st/park" ]; then
+      touch "$here/../st/git-broken"
+      i=0; while [ ! -e "$here/../st/release" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+      [ -e "$here/../st/git-stays-broken" ] || rm -f "$here/../st/git-broken"
+      rm -f "$here/../st/outdated-uv"; exit 0
+    fi
     if [ -e "$here/../st/outdated-git" ]; then rm "$here/../st/outdated-git"; exit 0; fi
     if [ -e "$here/../st/upgrade-ok" ]; then rm -f "$here/../st/outdated-uv"; exit 0; fi
     if [ -e "$here/../st/outdated-codex" ]; then
@@ -5077,6 +5085,86 @@ fn an_updater_whose_formulae_brew_does_not_touch_runs_beside_brew_upgrade() {
         "git: gettext pcre2\nlefthook: \nmise: \nopenssh: openssl@4\nuv: \nreadline: \n",
     );
     in_order(&s, &["  current codex", "  pending brew"]);
+}
+
+/// A `git` first on the provider path that fails while `st/git-broken` exists, with one line in
+/// `st/git-refused` per refused call, and otherwise runs `/usr/bin/git`.
+fn breakable_git(u: &Up) {
+    let p = u.fake.path().join("bin/git");
+    fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\nst={}\nif [ -e \"$st/git-broken\" ]; then echo refused >> \"$st/git-refused\"; exit 1; fi\nexec /usr/bin/git \"$@\"\n",
+            u.fake.path().join("st").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Runs `["brew", "codex"]` where codex runs beside brew's upgrade and ends while that upgrade
+/// breaks git, so both tracked-file reads after codex fail. Returns the standard output.
+fn codex_parked_beside_brew(git_stays_broken: bool) -> String {
+    let u = Up::new(r#"["brew", "codex"]"#);
+    breakable_git(&u);
+    fs::write(u.st("outdated-uv"), "").unwrap();
+    fs::write(u.st("park"), "").unwrap();
+    fs::write(
+        u.st("brew-deps"),
+        "git: gettext pcre2\nlefthook: \nmise: \nopenssh: openssl@4\nuv: \nreadline: \n",
+    )
+    .unwrap();
+    if git_stays_broken {
+        fs::write(u.st("git-stays-broken"), "").unwrap();
+    }
+    let child = u
+        .command(&[])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Both reads after codex were refused: its row is parked until brew ends.
+    let t0 = std::time::Instant::now();
+    while fs::read_to_string(u.st("git-refused"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+        < 2
+    {
+        assert!(t0.elapsed().as_secs() < 60, "{}", u.log());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(u.log().contains("codex update"), "{}", u.log());
+    fs::write(u.st("release"), "").unwrap();
+    let o = child.wait_with_output().unwrap();
+    let s = stdout(&o);
+    assert_eq!(code(&o), 0, "{s}\n{}", stderr(&o));
+    s
+}
+
+/// docs/upgrade.md, "Tracked files": a row whose reads fail while brew runs waits for brew to
+/// end, is read again then, and is recorded after brew's row.
+#[test]
+fn a_row_whose_tracked_read_fails_while_brew_runs_is_read_again_when_brew_ends() {
+    let s = codex_parked_beside_brew(false);
+    assert!(!s.contains("could not be checked"), "{s}");
+    in_order(&s, &["upgrade:\n", " brew ", "  current codex"]);
+}
+
+/// The same row, when git still fails after brew ended, fails with the cause.
+#[test]
+fn a_parked_row_that_still_cannot_be_read_after_brew_fails() {
+    let s = codex_parked_beside_brew(true);
+    in_order(
+        &s,
+        &[
+            "upgrade:\n",
+            "  failed brew",
+            "the tracked files could not be checked after brew",
+            "  failed codex",
+            "the tracked files could not be checked after codex",
+        ],
+    );
 }
 
 /// Runs `["brew", "codex"]` to its end and checks that codex started after brew's last command.
