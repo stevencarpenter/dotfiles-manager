@@ -1666,7 +1666,38 @@ pub fn uninstall_version(
     selector: &str,
     version: &str,
 ) -> Result<(), Refusal> {
-    let (program, args, env) = match adapter {
+    let (program, args, env) = uninstall_args(adapter, selector, version)?;
+    change(
+        runner,
+        program,
+        &args,
+        &env,
+        &format!("{program} uninstall {selector}"),
+    )
+}
+
+/// The command a person runs to uninstall every version in `versions`, built as
+/// `uninstall_version` builds its own. `None` when no version can be uninstalled that way.
+pub fn uninstall_command(adapter: &str, selector: &str, versions: &[String]) -> Option<String> {
+    let mut words: Vec<String> = Vec::new();
+    for v in versions {
+        let (program, args, _) = uninstall_args(adapter, selector, v).ok()?;
+        if words.is_empty() {
+            words.push(program.into());
+        }
+        for a in args {
+            if !words.contains(&a) {
+                words.push(a);
+            }
+        }
+    }
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+type Argv = (&'static str, Vec<String>, Vec<(String, String)>);
+
+fn uninstall_args(adapter: &str, selector: &str, version: &str) -> Result<Argv, Refusal> {
+    Ok(match adapter {
         HOMEBREW => {
             let (tap, n) = selector
                 .rsplit_once('/')
@@ -1713,14 +1744,7 @@ pub fn uninstall_version(
                 "unsupported trial package provider",
             ));
         }
-    };
-    change(
-        runner,
-        program,
-        &args,
-        &env,
-        &format!("{program} uninstall {selector}"),
-    )
+    })
 }
 
 /// Uninstalls Homebrew formulae by name in one call (`purge`'s dependencies). Brew checks the

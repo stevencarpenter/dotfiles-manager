@@ -159,6 +159,29 @@ impl Decision {
             .map_err(|e| Refusal::new(Code::IoFailed, format!("cannot digest the purge: {e}")))
     }
 
+    /// The refusal when the package is kept because its installed versions do not identify the
+    /// trial's: ending the trial then would leave an install that no purge can remove.
+    fn version_blocked(&self) -> Option<Refusal> {
+        let (adapter, item) = self.package.as_ref()?;
+        let (why, e) = item.version_kept()?;
+        let fix = match package::uninstall_command(adapter, &e.selector, &e.installed) {
+            Some(c) => format!("run {c}"),
+            None => format!("uninstall {} with {adapter} by hand", visible(&item.name)),
+        };
+        Some(Refusal::new(
+            Code::Conflict,
+            format!(
+                "trial {id} cannot end: {} {}: {} (trial version {}; installed: {}). Nothing was changed. Fix: {fix}, then run dfm purge {id} again. To keep the tool, adopt the trial instead",
+                adapter,
+                visible(&item.name),
+                visible(why),
+                visible(&e.version),
+                visible(&e.installed.join(", ")),
+                id = self.trial_id,
+            ),
+        ))
+    }
+
     fn print(&self, out: &mut dyn Write, digest: &str) -> std::io::Result<()> {
         writeln!(out, "purge: {} tool={}", self.trial_id, self.tool)?;
         match (&self.package, &self.script) {
@@ -234,11 +257,13 @@ fn same_package(adapter: &str, a: &str, b: &str) -> bool {
     }
 }
 
-/// The version the successful trial installed and every matching version observed for this plan.
+/// The version the successful trial installed, every matching version observed for this plan,
+/// and the version an uninstall removes (`None` when the step is not `Do`).
 struct VersionEvidence {
     selector: String,
     version: String,
     installed: Vec<String>,
+    remove: Option<String>,
 }
 
 struct PackageItem {
@@ -264,16 +289,28 @@ impl PackageItem {
         version: &str,
     ) -> Result<Self, Refusal> {
         let installed = package::trial_versions(runner, adapter, selector)?;
-        let step = if installed.is_empty() {
-            Step::Absent
-        } else if !package::removable_trial_version(adapter, version) {
-            Step::Keep("the provider supplied no exact removable version".into())
-        } else if !installed.iter().any(|v| v == version) {
-            Step::Keep("the trial's exact installed version is gone".into())
-        } else if adapter == HOMEBREW && installed.len() != 1 {
-            Step::Keep("Homebrew has other installed versions".into())
-        } else {
-            Step::Do
+        // Trials update like adopted packages (`sync`'s brew upgrade, `packages --update`), so a
+        // single installed version stands for the trial's even when the update replaced it.
+        // Homebrew uninstalls the whole rack, so it needs that single version.
+        let remove = match installed.as_slice() {
+            [only] => Some(only.clone()),
+            _ if adapter != HOMEBREW && installed.iter().any(|v| v == version) => {
+                Some(version.to_string())
+            }
+            _ => None,
+        };
+        let removable = |v: &str| package::removable_trial_version(adapter, v);
+        let (step, remove) = match remove {
+            _ if installed.is_empty() => (Step::Absent, None),
+            Some(r) if removable(version) && removable(&r) => (Step::Do, Some(r)),
+            Some(_) => (
+                Step::Keep("the provider supplied no exact removable version".into()),
+                None,
+            ),
+            None => (
+                Step::Keep("several versions are installed and none is only the trial's".into()),
+                None,
+            ),
         };
         Ok(Self {
             name: name.into(),
@@ -282,12 +319,22 @@ impl PackageItem {
                 selector: selector.into(),
                 version: version.into(),
                 installed,
+                remove,
             }),
         })
     }
 
+    /// Kept because the installed versions do not identify the trial's: only a probe sets
+    /// evidence, so a kept item with evidence was kept for a version reason.
+    fn version_kept(&self) -> Option<(&str, &VersionEvidence)> {
+        match (&self.step, &self.evidence) {
+            (Step::Keep(why), Some(e)) => Some((why, e)),
+            _ => None,
+        }
+    }
+
     fn json(&self) -> serde_json::Value {
-        json!({"name": self.name, "step": step_json(&self.step), "versions": self.evidence.as_ref().map(|v| json!({"selector": v.selector, "trial_version": v.version, "installed": v.installed}))})
+        json!({"name": self.name, "step": step_json(&self.step), "versions": self.evidence.as_ref().map(|v| json!({"selector": v.selector, "trial_version": v.version, "installed": v.installed, "remove": v.remove}))})
     }
 
     fn print(&self, out: &mut dyn Write, action: &str) -> std::io::Result<()> {
@@ -302,11 +349,16 @@ impl PackageItem {
         line(out, &what, &self.step)
     }
 
-    fn check_before(&self, runner: &Runner, adapter: &str) -> Result<&VersionEvidence, Refusal> {
+    /// The selector and the version to uninstall, when the installed versions are still the
+    /// approved ones.
+    fn check_before(&self, runner: &Runner, adapter: &str) -> Result<(&str, &str), Refusal> {
         let e = self
             .evidence
             .as_ref()
             .ok_or_else(|| Refusal::new(Code::StateInvalid, "uninstall lacks verified versions"))?;
+        let remove = e.remove.as_deref().ok_or_else(|| {
+            Refusal::new(Code::StateInvalid, "uninstall lacks a removable version")
+        })?;
         if package::trial_versions(runner, adapter, &e.selector)? != e.installed {
             return Err(Refusal::new(
                 Code::PlanStale,
@@ -316,7 +368,7 @@ impl PackageItem {
                 ),
             ));
         }
-        Ok(e)
+        Ok((&e.selector, remove))
     }
 
     fn check_after(&self, runner: &Runner, adapter: &str) -> Result<(), Refusal> {
@@ -327,7 +379,7 @@ impl PackageItem {
         let remaining: Vec<_> = e
             .installed
             .iter()
-            .filter(|v| **v != e.version)
+            .filter(|v| Some(v.as_str()) != e.remove.as_deref())
             .cloned()
             .collect();
         if package::trial_versions(runner, adapter, &e.selector)? != remaining {
@@ -1709,6 +1761,9 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
         )
         .map_err(w)?;
     }
+    if let Some(blocked) = first.version_blocked() {
+        return Err(blocked);
+    }
     if let Some(approved) = &args.yes_plan
         && *approved != digest
     {
@@ -1833,8 +1888,8 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             && item.step == Step::Do
         {
             let failed = act("uninstall", adapter, &item.name, vec![], false, &|| {
-                let e = item.check_before(&runner, adapter)?;
-                package::uninstall_version(&runner, adapter, &e.selector, &e.version)?;
+                let (selector, version) = item.check_before(&runner, adapter)?;
+                package::uninstall_version(&runner, adapter, selector, version)?;
                 item.check_after(&runner, adapter)
             })?;
             if failed.is_some() {
