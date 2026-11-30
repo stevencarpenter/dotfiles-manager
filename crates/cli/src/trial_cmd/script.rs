@@ -998,6 +998,7 @@ pub(super) fn run(
     let readable =
         Store::open_read(sys, &layout, fail.clone())?.ok_or_else(crate::state_lost_refusal)?;
     readable.require_identity(&binding)?;
+    super::check_new_id(&readable, &trial_id)?;
     let paths = candidates(&layout.home, &tool, &args.configs)?;
     for p in &paths {
         readable.check_claim(p)?;
@@ -1103,18 +1104,6 @@ pub(super) fn run(
     if s.tty && !std::io::stdin().is_terminal() {
         return Err(usage("--tty needs a terminal on standard input"));
     }
-    let conflict = || {
-        Refusal::new(
-            Code::Conflict,
-            format!(
-                "trial {trial_id} already exists in state/trials/; nothing was changed. Fix: pass another --id"
-            ),
-        )
-    };
-    let file = format!("{trial_id}.json");
-    if readable.load().trials.iter().any(|(n, _)| *n == file) {
-        return Err(conflict());
-    }
     drop(readable);
     fail.hit("trial-before-lock")?;
 
@@ -1177,7 +1166,7 @@ pub(super) fn run(
         Ok(true) => {}
         Ok(false) => {
             drop_run_file();
-            return Err(store.stamp(conflict()));
+            return Err(store.stamp(super::id_taken(&trial_id, false)));
         }
         Err(e) => {
             drop_run_file();

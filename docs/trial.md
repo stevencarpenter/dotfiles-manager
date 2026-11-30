@@ -273,7 +273,7 @@ The record is not changed by an update. It keeps what the trial saw at its start
 | Native isolated configuration | Not used. No adapter declares one, and the trial does not start the tool. |
 | Dependencies | Recorded in `package.install.dependencies` from the provider's own listing (brew only; mise lists none). A dependency may be shared, so purge must decide per dependency. |
 | Pre-existing tool | Still recorded (baseline, owners, candidates) with a `current` receipt, so `adopt` can later promote its configuration. |
-| Second trial of a tool | Refused (`E_CONFLICT`) while the record exists, also when its install was interrupted. `--id` names a second trial. |
+| Second trial of a tool | Refused (`E_CONFLICT`) while the record exists, also when its install was interrupted. The check runs before any probe, so `--preview` reports it. `--id` names a second trial. The fix names `dfm purge <id>` for an active record; an adopted record stays, so its fix names only `--id`. |
 | Receipt for a crash | None. A crash after the record or the intent leaves the record, the journal and `state check`'s finding. Only a run that reaches its end writes a receipt. |
 | Signal handlers | Armed once, before the first probe. The gate test in `crates/cli/tests/gate.rs` lists `trial_cmd.rs` beside `apply_cmd.rs` as the only callers. |
 

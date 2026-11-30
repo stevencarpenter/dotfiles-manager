@@ -195,6 +195,30 @@ pub fn parse_args(m: &clap::ArgMatches) -> Result<Args, Refusal> {
     })
 }
 
+/// Refuses a trial id that already has a record, before any probe and before the preview. An
+/// active trial ends with purge; an adopted record stays, so only another id helps.
+fn check_new_id(store: &Store, trial_id: &str) -> Result<(), Refusal> {
+    let file = format!("{trial_id}.json");
+    match store.load().trials.into_iter().find(|(n, _)| *n == file) {
+        None => Ok(()),
+        Some((_, r)) => Err(id_taken(trial_id, r.is_ok_and(|t| !t.is_active()))),
+    }
+}
+
+fn id_taken(trial_id: &str, adopted: bool) -> Refusal {
+    let fix = if adopted {
+        "pass another --id (an adopted trial keeps its record)".to_string()
+    } else {
+        format!("pass another --id, or end it with dfm purge {trial_id}")
+    };
+    Refusal::new(
+        Code::Conflict,
+        format!(
+            "trial {trial_id} already exists in state/trials/; nothing was changed. Fix: {fix}"
+        ),
+    )
+}
+
 fn package_value(name: &str) -> Value {
     let mut t = Table::new();
     t.insert("name".into(), Value::String(name.into()));
@@ -627,6 +651,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     let readable =
         Store::open_read(sys, &layout, fail.clone())?.ok_or_else(crate::state_lost_refusal)?;
     readable.require_identity(&binding)?;
+    check_new_id(&readable, &trial_id)?;
     let paths = candidates(&layout.home, &tool, &args.configs)?;
     // A data candidate that is also a configuration candidate is observed once, as configuration.
     for p in &paths {
@@ -689,18 +714,6 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             ),
         ));
     };
-    let file = format!("{trial_id}.json");
-    let conflict = || {
-        Refusal::new(
-            Code::Conflict,
-            format!(
-                "trial {trial_id} already exists in state/trials/; nothing was changed. Fix: pass another --id, or purge it with dfm purge"
-            ),
-        )
-    };
-    if readable.load().trials.iter().any(|(n, _)| *n == file) {
-        return Err(conflict());
-    }
     drop(readable);
     fail.hit("trial-before-lock")?;
 
@@ -727,7 +740,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     // replaced.
     let mut record = locked.record(started, &op_id);
     if !store.create_trial(&record)? {
-        return Err(store.stamp(conflict()));
+        return Err(store.stamp(id_taken(&trial_id, false)));
     }
 
     // From here on the record exists and every outcome, journaled or not, ends in a receipt and

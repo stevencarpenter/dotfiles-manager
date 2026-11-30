@@ -280,20 +280,16 @@ fn a_new_tool_is_installed_and_the_trial_record_survives_the_process() {
     let t = text(&o.stdout);
     assert!(t.contains("OK      D_TRIAL trial"), "{t}");
     assert!(t.contains("trials/trial-atuin"), "{t}");
-    // A second trial of the same tool is refused before any write.
-    let o = fx.trial(&["atuin", "--provider", BREW, "--preview"]);
-    let d2 = digest_of(&o);
-    assert_ne!(
-        d2, digest,
-        "the tool is installed now, so the decision changed"
-    );
-    let o = fx.trial(&["atuin", "--provider", BREW, "--yes-plan", &d2]);
-    assert_eq!(code(&o), 3, "{}", stderr(&o));
-    assert!(
-        stderr(&o).contains("E_CONFLICT trial trial-atuin already exists"),
-        "{}",
-        stderr(&o)
-    );
+    // A second trial of the same tool is refused at the preview, before any probe or write.
+    for last in [&["--preview"][..], &["--yes-plan", &digest]] {
+        let o = fx.trial(&[&["atuin", "--provider", BREW][..], last].concat());
+        assert_eq!(code(&o), 3, "{}", stderr(&o));
+        assert!(
+            stderr(&o).contains("E_CONFLICT trial trial-atuin already exists"),
+            "{}",
+            stderr(&o)
+        );
+    }
     assert_eq!(fx.entries("receipts").len(), 1);
 }
 
@@ -2036,4 +2032,36 @@ fn doctor_names_the_trial_or_purge_fix_for_an_intent_that_no_apply_settles() {
     // The purge the fix names runs beside the open entries.
     let o = fx.purge(&["trial-atuin", "--preview"]);
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+}
+
+#[test]
+fn a_taken_trial_id_is_refused_at_the_preview_with_the_fix_its_record_allows() {
+    let fx = Fx::new();
+    fx.brew_trial();
+    let o = fx.trial(&["atuin", "--provider", BREW, "--preview"]);
+    assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        stderr(&o).contains("E_CONFLICT trial trial-atuin already exists")
+            && stderr(&o).contains("Fix: pass another --id, or end it with dfm purge trial-atuin"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(
+        !text(&o.stdout).contains("plan digest:"),
+        "{}",
+        text(&o.stdout)
+    );
+    // An adopted record stays, and purge refuses it: only another id helps.
+    let path = fx.state().join("trials/trial-atuin.json");
+    let mut t = fx.json(&path);
+    t["adopted"] = serde_json::json!({"op_id": "adopt-1-2", "module": "extra", "at_unix_ns": 9});
+    fs::write(&path, serde_json::to_vec(&t).unwrap()).unwrap();
+    let o = fx.trial(&["atuin", "--provider", BREW, "--preview"]);
+    assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+    let e = stderr(&o);
+    assert!(
+        e.contains("Fix: pass another --id (an adopted trial keeps its record)"),
+        "{e}"
+    );
+    assert!(!e.contains("dfm purge"), "{e}");
 }
