@@ -174,10 +174,13 @@ pub(crate) fn settle_all(
                 .iter()
                 .any(|r| r.resource == resource))
     };
-    // Settle existing ownership before closing an update, replacement or removal. A failed
-    // ledger write leaves the intent open for the next recovery.
+    // Settle existing ownership before closing an update, replacement, takeover or removal. A
+    // failed ledger write leaves the intent open for the next recovery.
     for i in unfinished(&store.read_journal_lenient()?) {
-        if !matches!(i.op.as_str(), "update-file" | "replace-link" | "remove") {
+        if !matches!(
+            i.op.as_str(),
+            "update-file" | "replace-link" | "adopt-file" | "remove"
+        ) {
             continue;
         }
         let (probe, live) = inspect(store, w, i);
@@ -382,12 +385,16 @@ pub(crate) fn close_done(
         (Some(out), Some(live)) => finished_output(e, out, live),
         _ => None,
     };
-    // An update or replace already owns its path with the old fingerprint. The ledger moves
-    // first: a failure leaves no terminal entry, and the next run repairs it.
+    // An update or replace already owns its path with the old fingerprint, and a takeover
+    // (`adopt-file`) was approved to own the link it made. The ledger moves first, as in apply:
+    // a failure leaves no terminal entry, and the next run repairs it.
     if let Some(owned) = &finished
-        && matches!(e.op.as_str(), "update-file" | "replace-link")
         && e.class == Class::Normal
-        && holds_other_fingerprint(store, &e.resource, owned)?
+        && match e.op.as_str() {
+            "adopt-file" => true,
+            "update-file" | "replace-link" => holds_other_fingerprint(store, &e.resource, owned)?,
+            _ => false,
+        }
     {
         record_output(
             store,

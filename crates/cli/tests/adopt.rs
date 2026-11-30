@@ -1482,16 +1482,16 @@ fn a_third_run_completes_after_two_stops_in_a_row() {
 }
 
 #[test]
-fn a_second_run_completes_after_state_recover_left_the_link_unowned() {
+fn a_second_run_completes_after_state_recover_settled_the_link() {
     let reference = reference_tree();
     let fx = Fx::new();
     fx.live(LIVE, TUICR);
     interrupted(&fx, "link-after-rename:abort");
-    // Recovery alone closes the engine's intent without recording the owner.
+    // Recovery alone closes the engine's intent and records the owner of the link in place.
     let o = fx.run(&["state", "recover"]);
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), out(&o));
     assert!(fs::read_link(fx.h(LIVE)).is_ok());
-    assert!(fx.owners(LIVE).is_empty());
+    assert_eq!(fx.owners(LIVE), ["core.config-tuicr-config-toml"]);
     let link_ino = fx.ino(&fx.h(LIVE));
     let o = fx.adopt(&["--module", "core", "--preview"]);
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), out(&o));

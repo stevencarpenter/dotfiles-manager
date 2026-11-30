@@ -1952,6 +1952,52 @@ fn recovery_settles_an_interrupted_adopt_file_by_what_is_at_the_path() {
 }
 
 #[test]
+fn recovery_owns_the_link_of_an_adopt_file_that_ended_after_the_rename() {
+    use dfm_model::state::{Recovery, RecoveryOutput};
+    // A crash after the rename and before the ledger write leaves only the intent.
+    let s = setup();
+    let (_, root) = adopt_file_op(&s);
+    let link = format!("{root}/x");
+    fs::remove_file(s.h.0.join("l")).unwrap();
+    symlink(&link, s.h.0.join("l")).unwrap();
+    s.store
+        .append_journal(&JournalEntry {
+            schema: dfm_model::state::SCHEMA,
+            op_id: format!("{}-1", jid(1)),
+            op: "adopt-file".into(),
+            phase: Phase::Intent,
+            at: "2026-10-10T00:00:00.000000000Z".into(),
+            resource: "core.x".into(),
+            adapter: "git-config/v1".into(),
+            class: Class::Normal,
+            recovery: Some(Recovery {
+                outputs: vec![RecoveryOutput {
+                    path: s.h.0.join("l").to_str().unwrap().into(),
+                    existed_before: true,
+                    expected_sha256: Some(link_fingerprint(&link)),
+                }],
+                snapshot: None,
+            }),
+            token: None,
+            reason: None,
+        })
+        .unwrap();
+    let st = recover_now(&s);
+    assert!(st.open.is_empty(), "{:?}", st.open);
+    assert_eq!(st.closed, [(format!("{}-1", jid(1)), Phase::Done)]);
+    let l = s.store.read_ledger().unwrap();
+    assert_eq!(l.resources.len(), 1, "{l:?}");
+    assert_eq!(l.resources[0].resource, "core.x");
+    let out = &l.resources[0].owned_outputs[0];
+    assert_eq!(out.path, s.h.0.join("l").to_str().unwrap());
+    assert_eq!(
+        out.fingerprint.as_deref(),
+        Some(link_fingerprint(&link).as_str())
+    );
+    assert_eq!(out.mode, 0o777);
+}
+
+#[test]
 fn an_adoption_records_the_link_and_writes_nothing_to_home() {
     let s = setup();
     let p = plan(vec![adopt_op(&s)]);
