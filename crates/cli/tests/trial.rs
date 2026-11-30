@@ -1891,6 +1891,52 @@ fn purge_removes_the_one_installed_version_of_a_rolled_mise_trial() {
     assert!(fx.entries("trials").is_empty());
 }
 
+/// `brew uninstall` removes the rack whatever its one version is called, so a cask that Homebrew
+/// keeps as `latest` is removed like any other single version.
+#[test]
+fn purge_removes_a_single_homebrew_version_that_is_not_exact() {
+    let fx = Fx::new();
+    fx.marker("official-cask", "atuin\n");
+    let pkg = "homebrew/cask/atuin";
+    let o = fx.trial(&[pkg, "--provider", BREW, "--preview"]);
+    let o = fx.trial(&[pkg, "--provider", BREW, "--yes-plan", &digest_of(&o)]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let room = fx.fake.path().join("Caskroom/atuin");
+    fs::rename(room.join("1.0.0"), room.join("latest")).unwrap();
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        fx.log()
+            .contains("brew uninstall --cask homebrew/cask/atuin |"),
+        "{}",
+        fx.log()
+    );
+    assert!(!room.exists());
+    assert!(fx.entries("trials").is_empty());
+}
+
+/// A mise version that names no exact install cannot be passed to `mise uninstall`, so the
+/// purge changes nothing and names the manual fix.
+#[test]
+fn a_mise_version_that_is_not_exact_blocks_the_purge() {
+    for odd in ["nightly", "temurin-21.0.5"] {
+        let fx = Fx::new();
+        fx.mise_trial();
+        fx.marker("installed-mise", &format!("duckdb 2.0.0\nduckdb {odd}\n"));
+        let o = fx.purge(&["trial-duckdb", "--preview"]);
+        assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+        let e = stderr(&o);
+        assert!(e.contains("E_CONFLICT"), "{e}");
+        assert!(
+            e.contains("the provider supplied no exact removable version"),
+            "{e}"
+        );
+        assert!(e.contains("uninstall duckdb with mise/v1 by hand"), "{e}");
+        assert!(!fx.log().contains("mise uninstall"), "{}", fx.log());
+        assert_eq!(fx.entries("trials").len(), 1);
+    }
+}
+
 /// `packages --update` installs a newer version beside the trial's (docs/toolchains.md). The
 /// tool was absent before the trial and no other trial uses it, so every version the selector
 /// matches arrived after the trial began.

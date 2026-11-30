@@ -75,10 +75,42 @@ pub fn parse_args(m: &clap::ArgMatches) -> Result<Args, Refusal> {
 
 /// What purge does with one item: change it, find nothing to do, or keep it for a reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
+enum Step<K = String> {
     Do,
     Absent,
-    Keep(String),
+    Keep(K),
+}
+
+/// Why purge keeps the trial package or a dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PackageKeep {
+    /// Pre-existing, shared, or without the evidence to uninstall it: the trial still ends.
+    Other(String),
+    /// The installed versions do not say what to uninstall. Ending the trial would leave an
+    /// install that no later purge can remove, so the purge is refused.
+    Versions(VersionBlock),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionBlock {
+    /// A Homebrew rack with more than one version: `brew uninstall` removes them all.
+    Several,
+    /// A mise version that names no exact install (`nightly`, `temurin-21.0.5`).
+    Inexact,
+}
+
+impl std::fmt::Display for PackageKeep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Other(why) => why,
+            Self::Versions(VersionBlock::Several) => {
+                "several versions are installed and none is only the trial's"
+            }
+            Self::Versions(VersionBlock::Inexact) => {
+                "the provider supplied no exact removable version"
+            }
+        })
+    }
 }
 
 /// A recorded path as it is now.
@@ -122,11 +154,11 @@ struct Decision {
     stamp: Stamp,
 }
 
-fn step_json(s: &Step) -> serde_json::Value {
+fn step_json<K: std::fmt::Display>(s: &Step<K>) -> serde_json::Value {
     match s {
         Step::Do => json!("do"),
         Step::Absent => json!("absent"),
-        Step::Keep(why) => json!({ "keep": why }),
+        Step::Keep(why) => json!({ "keep": why.to_string() }),
     }
 }
 
@@ -163,7 +195,10 @@ impl Decision {
     /// trial's: ending the trial then would leave an install that no purge can remove.
     fn version_blocked(&self) -> Option<Refusal> {
         let (adapter, item) = self.package.as_ref()?;
-        let (why, e) = item.version_kept()?;
+        let (Step::Keep(why @ PackageKeep::Versions(_)), Some(e)) = (&item.step, &item.evidence)
+        else {
+            return None;
+        };
         let fix = match package::uninstall_command(adapter, &e.selector, &e.installed) {
             Some(c) => format!("run {c}"),
             None => format!("uninstall {} with {adapter} by hand", visible(&item.name)),
@@ -174,7 +209,7 @@ impl Decision {
                 "trial {id} cannot end: {} {}: {} (trial version {}; installed: {}). Nothing was changed. Fix: {fix}, then run dfm purge {id} again. To keep the tool, adopt the trial instead",
                 adapter,
                 visible(&item.name),
-                visible(why),
+                visible(&why.to_string()),
                 visible(&e.version),
                 visible(&e.installed.join(", ")),
                 id = self.trial_id,
@@ -238,11 +273,11 @@ impl Decision {
     }
 }
 
-fn line(out: &mut dyn Write, what: &str, s: &Step) -> std::io::Result<()> {
+fn line<K: std::fmt::Display>(out: &mut dyn Write, what: &str, s: &Step<K>) -> std::io::Result<()> {
     match s {
         Step::Do => writeln!(out, "action: {what}"),
         Step::Absent => writeln!(out, "nothing: {what} (already absent)"),
-        Step::Keep(why) => writeln!(out, "keep: {what}: {}", visible(why)),
+        Step::Keep(why) => writeln!(out, "keep: {what}: {}", visible(&why.to_string())),
     }
 }
 
@@ -267,7 +302,7 @@ struct VersionEvidence {
 
 struct PackageItem {
     name: String,
-    step: Step,
+    step: Step<PackageKeep>,
     evidence: Option<VersionEvidence>,
 }
 
@@ -275,7 +310,7 @@ impl PackageItem {
     fn keep(name: &str, why: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            step: Step::Keep(why.into()),
+            step: Step::Keep(PackageKeep::Other(why.into())),
             evidence: None,
         }
     }
@@ -288,19 +323,26 @@ impl PackageItem {
         version: &str,
     ) -> Result<Self, Refusal> {
         let installed = package::trial_versions(runner, adapter, selector)?;
-        let removable = |v: &str| package::removable_trial_version(adapter, v);
         // Trials update like adopted packages (`sync`'s brew upgrade, `packages --update`). The
         // caller probes only a tool that was absent before the trial and that no other trial
         // uses, so every version the selector matches arrived after the trial began, and mise
-        // removes each one. Homebrew uninstalls the whole rack, so it needs a single version.
+        // removes each one. Homebrew uninstalls the whole rack, whatever its version is called,
+        // so it needs a single version.
         let step = if installed.is_empty() {
             Step::Absent
-        } else if adapter == HOMEBREW && installed.len() > 1 {
-            Step::Keep("several versions are installed and none is only the trial's".into())
-        } else if removable(version) && installed.iter().all(|v| removable(v)) {
+        } else if adapter == HOMEBREW {
+            match installed.len() {
+                1 => Step::Do,
+                _ => Step::Keep(PackageKeep::Versions(VersionBlock::Several)),
+            }
+        } else if [version]
+            .into_iter()
+            .chain(installed.iter().map(String::as_str))
+            .all(package::removable_mise_version)
+        {
             Step::Do
         } else {
-            Step::Keep("the provider supplied no exact removable version".into())
+            Step::Keep(PackageKeep::Versions(VersionBlock::Inexact))
         };
         Ok(Self {
             name: name.into(),
@@ -311,15 +353,6 @@ impl PackageItem {
                 installed,
             }),
         })
-    }
-
-    /// Kept because the installed versions do not identify the trial's: only a probe sets
-    /// evidence, so a kept item with evidence was kept for a version reason.
-    fn version_kept(&self) -> Option<(&str, &VersionEvidence)> {
-        match (&self.step, &self.evidence) {
-            (Step::Keep(why), Some(e)) => Some((why, e)),
-            _ => None,
-        }
     }
 
     fn json(&self) -> serde_json::Value {
