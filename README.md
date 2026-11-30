@@ -40,7 +40,7 @@ Approval rules of `sync`, the daily command:
 Rules for every command:
 
 - `--preview` prints the plan and changes nothing.
-- Exit codes: 0 ok, 1 failed, 2 usage, 3 blocked before mutation, 4 declined, 5 pending, 130 interrupted, 143 terminated.
+- Exit codes: 0 ok, 1 failed, 2 usage, 3 blocked before mutation, 4 declined, 5 pending, 130 interrupted, 143 terminated. One exception: `dfm state recover` exits 3 while an entry stays open, after it journals the entries it settled ([state](docs/state.md)).
 
 `dfm --help` prints the full command reference.
 
