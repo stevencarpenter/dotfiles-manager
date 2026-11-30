@@ -193,10 +193,6 @@ pub enum Approval {
 impl Approval {
     pub const ALL: [Approval; 2] = [Approval::Disruptive, Approval::Adopt];
 
-    pub fn from_flag(flag: &str) -> Option<Approval> {
-        Approval::ALL.into_iter().find(|a| a.flag() == flag)
-    }
-
     /// The approval an operation needs: a removal or a service restart is disruptive, an
     /// adoption and the first write into an existing co-owned file (`takeover`) are adoptions.
     pub fn of(op: &Operation) -> Option<Approval> {
