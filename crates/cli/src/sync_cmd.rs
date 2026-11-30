@@ -2815,9 +2815,10 @@ fn upgrade(
             };
             let u = updaters[i];
             let stopped = dfm_engine::signal::requested().is_some();
-            // A blocked updater ran no command and is not compared. After a stop the runner
-            // starts no command, git included, so nothing is compared.
-            if row.status == state::Status::Blocked || stopped {
+            // A blocked row is compared too: an updater can end blocked after its commands ran
+            // (a `--version` that printed nothing, one checkout pulled before another blocked).
+            // After a stop the runner starts no command, git included, so nothing is compared.
+            if stopped {
                 guard.since.remove(&i);
             } else {
                 // One more read when the first fails: brew may be replacing git at that moment.

@@ -5114,6 +5114,36 @@ fn every_dependent_waits_for_brew_when_its_dependencies_cannot_be_read() {
     codex_waits_for_brew(&u);
 }
 
+/// An updater that ends blocked after a command ran is checked too: a `--version` that prints no
+/// version blocks the row, and the tracked file it changed fails it.
+#[test]
+fn a_blocked_updater_that_changed_a_tracked_file_fails_its_row() {
+    let u = Up::new(r#"["claude"]"#);
+    let o = u.sync(&["--no-upgrade"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let tracked = u.fx.root.join("profiles/t-01.toml");
+    put(
+        &u.fx.home.path().join(".local/bin"),
+        "claude",
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo changed >> {}\nexit 0\n",
+            tracked.display()
+        ),
+    );
+    let o = u.sync(&[]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains("  failed claude"), "{s}");
+    assert!(
+        s.contains("    note: claude --version printed no version"),
+        "{s}"
+    );
+    assert!(
+        s.contains("    note: E_CONFLICT: claude changed the tracked file "),
+        "{s}"
+    );
+}
+
 /// A tracked file that changes while two updaters run is charged to both: each row fails and
 /// names the overlap, because the guard sees the change, not its author.
 #[test]
