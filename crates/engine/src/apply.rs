@@ -887,14 +887,16 @@ impl Exec<'_, '_> {
     /// an `unknown` outcome that no probe settled.
     fn unknown_block(&self, op: &Operation, rel: &str, abs: &str) -> Result<(), Ended> {
         if let Some(id) = self.path_unknown(abs) {
+            let entries = self.run.store.read_journal_lenient().unwrap_or_default();
+            let refused = dfm_model::state::unresolved(&entries)
+                .iter()
+                .find(|u| u.unknown.op_id == id)
+                .and_then(recover::done_refused);
             return Err(blocked(
                 Code::OpInterrupted,
                 format!(
                     "{rel}: operation {id} left it in an unknown state. Nothing was changed. {}",
-                    recover::fix_text(
-                        id,
-                        self.unknown_paths.values().filter(|v| *v == id).count() > 1
-                    )
+                    recover::fix_text(id, refused)
                 ),
             ));
         }

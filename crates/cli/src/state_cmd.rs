@@ -288,7 +288,7 @@ pub fn recover_cmd(ctx: &Ctx, out: &mut dyn Write) -> Result<(), Refusal> {
         Some(first) => Err(Refusal::new(
             Code::OpInterrupted,
             format!(
-                "{} operation(s) stay open: {}. Nothing the machine shows clearly is left unsettled. Check the path, then run `dfm state resolve '{}' --as done|failed`{}",
+                "{} operation(s) stay open: {}. Nothing the machine shows clearly is left unsettled. Check the path, then run `dfm state resolve '{}' {}",
                 s.open.len(),
                 s.open
                     .iter()
@@ -296,10 +296,9 @@ pub fn recover_cmd(ctx: &Ctx, out: &mut dyn Write) -> Result<(), Refusal> {
                     .collect::<Vec<_>>()
                     .join(", "),
                 bounded(&first.id),
-                if s.open.iter().any(|o| o.paths.len() > 1) {
-                    " (an entry with more than one path cannot be resolved as done)"
-                } else {
-                    ""
+                match first.done_refused {
+                    Some(why) => format!("--as failed` ({why})"),
+                    None => "--as done|failed`".to_string(),
                 }
             ),
         )),

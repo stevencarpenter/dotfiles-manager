@@ -2047,6 +2047,62 @@ fn reconcile_does_not_settle_an_output_that_is_a_link_or_a_directory() {
 }
 
 #[test]
+fn recover_and_doctor_advise_only_failed_for_an_entry_without_a_fingerprint() {
+    let h = bound_home("no-fingerprint");
+    let out = out_file(h.path(), "secret");
+    let o = with_fail(
+        h.path(),
+        "after-intent:abort",
+        &[
+            "__record-op",
+            "--resource",
+            "core.secret",
+            "--output",
+            &out,
+            "--content",
+            "v",
+        ],
+    );
+    assert_eq!(o.status.signal(), Some(6));
+    // A sensitive output (a settings merge, a rendered template) records no fingerprint.
+    let j = state(h.path()).join("journal.jsonl");
+    let mut lines: Vec<serde_json::Value> = fs::read_to_string(&j)
+        .unwrap()
+        .lines()
+        .map(|l| json(l.as_bytes()))
+        .collect();
+    lines[0]["class"] = "sensitive".into();
+    lines[0]["recovery"]["outputs"][0]["expected_sha256"] = serde_json::Value::Null;
+    let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    fs::write(&j, body).unwrap();
+    fs::write(&out, "live").unwrap();
+    let id = lines[0]["op_id"].as_str().unwrap();
+
+    let r = run(h.path(), &["state", "recover"]);
+    assert_eq!(r.status.code(), Some(3), "{}", text(&r.stderr));
+    let said = text(&r.stderr);
+    assert!(
+        said.contains("--as failed") && !said.contains("--as done"),
+        "{said}"
+    );
+    assert!(said.contains("records no fingerprint"), "{said}");
+    let d = run(h.path(), &["doctor"]);
+    let said = text(&d.stdout);
+    assert!(said.contains(id), "{said}");
+    assert!(
+        said.contains("records no fingerprint") && !said.contains("--as done"),
+        "{said}"
+    );
+    let r = run(h.path(), &["state", "resolve", id, "--as", "done"]);
+    assert_eq!(r.status.code(), Some(3), "{}", text(&r.stderr));
+    assert!(
+        text(&r.stderr).contains("E_CONFLICT"),
+        "{}",
+        text(&r.stderr)
+    );
+}
+
+#[test]
 fn recover_does_not_advise_resolving_a_multi_path_entry_as_done() {
     let h = bound_home("multi-path");
     let out = out_file(h.path(), "victim");

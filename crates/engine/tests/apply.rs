@@ -4412,7 +4412,14 @@ fn a_merge_that_crashed_with_only_its_intent_blocks_its_path_until_resolved_fail
     for run in 1..=2 {
         let rep = go(&s, &merge_plan(&s), &Unchanged, &none());
         assert_eq!(rep.operations[0].status, Status::Blocked, "run {run}");
-        assert_eq!(rep.stopped.unwrap().code, Code::OpInterrupted, "run {run}");
+        let stopped = rep.stopped.unwrap();
+        assert_eq!(stopped.code, Code::OpInterrupted, "run {run}");
+        // `--as done` cannot succeed for it, so the fix offers only `--as failed`.
+        assert!(
+            stopped.detail.contains("--as failed") && !stopped.detail.contains("--as done"),
+            "run {run}: {}",
+            stopped.detail
+        );
         assert_eq!(
             fs::read(s.h.0.join("settings.json")).unwrap(),
             live,
@@ -4427,6 +4434,8 @@ fn a_merge_that_crashed_with_only_its_intent_blocks_its_path_until_resolved_fail
     let id = s.store.read_journal().unwrap()[0].op_id.clone();
     let sy = sys(&s.h);
     let home = Dir::open_home(&sy, &s.h.0).unwrap();
+    let e = dfm_engine::resolve(&s.store, (&sy, &home, s.h.0.as_path()), &id, true).unwrap_err();
+    assert_eq!(e.code, Code::Conflict, "{e}");
     dfm_engine::resolve(&s.store, (&sy, &home, s.h.0.as_path()), &id, false).unwrap();
     let rep = go(&s, &merge_plan(&s), &Unchanged, &none());
     assert_eq!(

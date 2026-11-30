@@ -125,6 +125,8 @@ pub struct Open {
     /// Whether the intent recorded at least one path. An intent with an empty list is treated
     /// like a missing intent: nothing can be probed or blocked by path.
     pub has_paths: bool,
+    /// Why it cannot be resolved as done, when it cannot ([`done_refused`]).
+    pub done_refused: Option<&'static str>,
 }
 
 /// What settling did.
@@ -245,6 +247,7 @@ pub(crate) fn settle_all(
                 resource: e.resource.clone(),
                 paths: u.paths().map(str::to_string).collect(),
                 has_paths: u.paths().next().is_some(),
+                done_refused: done_refused(&u),
             }),
         }
     }
@@ -539,17 +542,45 @@ pub(crate) fn quoted(id: &str) -> String {
     format!("'{}'", id.replace('\'', "'\\''"))
 }
 
-/// The text that tells an operator how to clear an open entry. `multi` is true for an entry
-/// with more than one recorded path, which cannot be resolved as done.
-pub(crate) fn fix_text(id: &str, multi: bool) -> String {
+/// Why `state resolve --as done` cannot settle this open entry, when it cannot ([`resolve`]).
+/// Done needs an intent with one recorded path and a result to compare there: the expected
+/// fingerprint, or the kind of entry for a removal or a new directory. A sensitive output
+/// records no fingerprint.
+pub fn done_refused(u: &Unresolved<'_>) -> Option<&'static str> {
+    let Some(intent) = u.intent else {
+        return Some("an entry with no intent record cannot be resolved as done");
+    };
+    let outputs = intent
+        .recovery
+        .as_ref()
+        .map_or(&[][..], |r| r.outputs.as_slice());
+    match outputs {
+        [] => Some("an entry with no recorded path cannot be resolved as done"),
+        [out]
+            if out.expected_sha256.is_none()
+                && !matches!(intent.op.as_str(), "remove" | JournalEntry::CREATE_DIR) =>
+        {
+            Some(
+                "an entry that records no fingerprint, such as a sensitive output, cannot be resolved as done",
+            )
+        }
+        [_] => None,
+        _ => Some("an entry with more than one path cannot be resolved as done"),
+    }
+}
+
+/// The text that tells an operator how to clear an open entry. `refused` is
+/// [`done_refused`] of the entry.
+pub(crate) fn fix_text(id: &str, refused: Option<&str>) -> String {
     let q = quoted(id);
-    let done = if multi {
-        "(this entry has more than one path and cannot be resolved as done)"
-    } else {
-        "(the path holds the result the operation expected)"
+    let how = match refused {
+        Some(why) => format!("`dfm state resolve {q} --as failed` ({why})"),
+        None => format!(
+            "`dfm state resolve {q} --as done` (the path holds the result the operation expected) or `--as failed`"
+        ),
     };
     format!(
-        "Fix: run `dfm state recover` (it settles what the machine shows clearly) or apply. If the entry stays open, check the path, then run `dfm state resolve {q} --as done` {done} or `--as failed`"
+        "Fix: run `dfm state recover` (it settles what the machine shows clearly) or apply. If the entry stays open, check the path, then run {how}"
     )
 }
 
