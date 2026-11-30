@@ -30,6 +30,19 @@ pub const GRACE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 const CHUNK: usize = 8192;
 
+/// Held across every `Command::spawn` here. On macOS std creates the child's pipes with `pipe`
+/// and marks them close-on-exec in a second step, so a child started on another thread between
+/// the two steps inherits them and keeps the first child's output open (`dfm sync` runs
+/// updaters on several threads).
+static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    let _held = SPAWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cmd.spawn()
+}
+
 /// Where providers are found and how their children are started.
 #[derive(Clone, Debug)]
 pub struct Runner {
@@ -283,8 +296,7 @@ impl Runner {
         } else if group {
             cmd.process_group(0);
         }
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn(&mut cmd)
             .map_err(|e| refused(format!("cannot start {}: {}", program.display(), e.kind())))?;
         let target = Target {
             pid: child.id(),
@@ -393,7 +405,7 @@ impl Runner {
     }
 
     fn spawn_shown(&self, cmd: &mut Command, req: &Shown<'_>) -> Result<End, Refusal> {
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = spawn(cmd).map_err(|e| {
             refused(format!(
                 "cannot start {}: {}",
                 req.program.display(),

@@ -161,6 +161,61 @@ fn a_timeout_ends_the_child_and_reports_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Updaters run on several threads at once (`dfm sync`). A child started on one thread must not
+/// inherit the output pipes of a child another thread is starting at that moment: it would hold
+/// them open, and the other run would wait for an end of file that does not come until the
+/// first child exits.
+#[test]
+fn concurrent_runs_do_not_hold_each_others_pipes() {
+    let d = scratch("concurrent");
+    script(
+        &d.join("bin"),
+        "tool",
+        "if [ \"$1\" = long ]; then exec sleep 3; fi; exit 0",
+    );
+    let r = Runner {
+        grace: Duration::from_millis(200),
+        ..runner(&d.join("bin"))
+    };
+    let until = Instant::now() + Duration::from_secs(6);
+    let long = ["long".to_string()];
+    let failures = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..48 {
+            s.spawn(|| {
+                while Instant::now() < until {
+                    let _ = r.run(&req(&long, None, 30));
+                }
+            });
+        }
+        for _ in 0..48 {
+            s.spawn(|| {
+                while Instant::now() < until {
+                    let t = Instant::now();
+                    let out = r.run(&req(&[], None, 30));
+                    let took = t.elapsed();
+                    // With the grace period of 200 ms, a short run whose pipes another child
+                    // holds ends with an error after three grace periods.
+                    if !matches!(&out, Ok(o) if o.success()) || took >= Duration::from_secs(10) {
+                        failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("{out:?} after {took:?}"));
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(
+        failures.is_empty(),
+        "{} failed: {:?}",
+        failures.len(),
+        failures.first()
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_program_that_fails_its_checks_does_not_run() {
     let d = scratch("checks");
