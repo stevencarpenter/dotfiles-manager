@@ -154,21 +154,24 @@ impl Platform {
     }
 }
 
-/// The login shell of `user` from the directory service (`UserShell`), or `None` when the
-/// record is unreadable or the value is not an absolute path without whitespace or control
-/// characters.
-pub fn login_shell(user: &str) -> Option<String> {
-    let record = run(&[
-        "/usr/bin/dscl",
-        ".",
-        "-read",
-        &format!("/Users/{user}"),
-        "UserShell",
-    ])?;
-    parse_user_shell(&record)
+/// The program that reads the login shell of a user from the directory service. The caller runs
+/// it through the bounded runner with [`login_shell_args`] and reads its output with
+/// [`parse_user_shell`].
+pub const LOGIN_SHELL_PROGRAM: &str = "dscl";
+
+/// The arguments of [`LOGIN_SHELL_PROGRAM`] that print the `UserShell` record of `user`.
+pub fn login_shell_args(user: &str) -> Vec<String> {
+    vec![
+        ".".into(),
+        "-read".into(),
+        format!("/Users/{user}"),
+        "UserShell".into(),
+    ]
 }
 
-fn parse_user_shell(record: &str) -> Option<String> {
+/// The login shell in a `UserShell` record, or `None` when the value is not an absolute path
+/// without whitespace or control characters.
+pub fn parse_user_shell(record: &str) -> Option<String> {
     let shell = record.strip_prefix("UserShell:")?.trim();
     (shell.starts_with('/') && !shell.chars().any(|c| c.is_whitespace() || c.is_control()))
         .then(|| shell.to_string())

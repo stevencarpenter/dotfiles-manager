@@ -399,13 +399,9 @@ pub(crate) fn install(
     let dfm_env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
-    let env = script_env(
-        runner,
-        &dfm_env,
-        false,
-        &install_env(&d)?,
-        account_login_shell,
-    )?;
+    let env = script_env(runner, &dfm_env, false, &install_env(&d)?, |u| {
+        account_login_shell(runner, u)
+    })?;
     let temp = env
         .iter()
         .find_map(|(n, v)| (n == "TMPDIR").then(|| PathBuf::from(v)))

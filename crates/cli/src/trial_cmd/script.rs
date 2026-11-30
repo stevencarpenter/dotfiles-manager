@@ -340,16 +340,25 @@ fn probe(runner: &Runner, program: &str, args: &[&str]) -> Result<String, Refusa
 /// The account's login shell. The isolated build takes it from `DFM_LOGIN_SHELL`, because the
 /// test HOME has no directory-service record.
 #[cfg(feature = "test-isolation")]
-pub(crate) fn account_login_shell(user: &str) -> Option<String> {
+pub(crate) fn account_login_shell(runner: &Runner, user: &str) -> Option<String> {
     match std::env::var("DFM_LOGIN_SHELL") {
         Ok(v) if !v.is_empty() => Some(v),
-        _ => dfm_platform_macos::login_shell(user),
+        _ => login_shell(runner, user),
     }
 }
 
 #[cfg(not(feature = "test-isolation"))]
-pub(crate) fn account_login_shell(user: &str) -> Option<String> {
-    dfm_platform_macos::login_shell(user)
+pub(crate) fn account_login_shell(runner: &Runner, user: &str) -> Option<String> {
+    login_shell(runner, user)
+}
+
+/// The login shell from the directory service, read through the runner with its timeout and
+/// output bound. `None` when the lookup fails or the value is not usable.
+fn login_shell(runner: &Runner, user: &str) -> Option<String> {
+    let args = dfm_platform_macos::login_shell_args(user);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let record = probe(runner, dfm_platform_macos::LOGIN_SHELL_PROGRAM, &args).ok()?;
+    dfm_platform_macos::parse_user_shell(&record)
 }
 
 /// The script's whole environment, sorted by name: a fixed list taken from `dfm_env` (dfm's
@@ -1019,7 +1028,9 @@ pub(super) fn run(
         .collect();
     // The script environment and the sandbox profile for `ledger`; neither needs the script.
     let confine = |ledger: &Ledger| -> Result<(Vec<(String, String)>, String), Refusal> {
-        let env = script_env(&runner, &dfm_env, s.tty, &s.env, account_login_shell)?;
+        let env = script_env(&runner, &dfm_env, s.tty, &s.env, |u| {
+            account_login_shell(&runner, u)
+        })?;
         let temp = env
             .iter()
             .find_map(|(n, v)| (n == "TMPDIR").then(|| PathBuf::from(v)))
@@ -1487,6 +1498,38 @@ mod tests {
                 .code,
             Code::Usage
         );
+    }
+
+    #[test]
+    fn the_login_shell_lookup_runs_through_the_runner_and_is_bounded() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("dfm-login-shell-{}", std::process::id()));
+        let bin = d.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let r = Runner {
+            search_path: vec![bin.clone()],
+            home: d.clone(),
+            cwd: d.join("run"),
+            uid: fs::metadata(&d).unwrap().uid(),
+            grace: Duration::from_millis(100),
+            detach: false,
+        };
+        let fake = |body: &str| {
+            let p = bin.join(dfm_platform_macos::LOGIN_SHELL_PROGRAM);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        fake(r#"[ "$*" = ". -read /Users/me UserShell" ] && echo "UserShell: /bin/zsh""#);
+        assert_eq!(login_shell(&r, "me").as_deref(), Some("/bin/zsh"));
+        // More output than the bound is no answer.
+        fake("/usr/bin/head -c 8192 /dev/zero | /usr/bin/tr '\\0' x");
+        assert_eq!(login_shell(&r, "me"), None);
+        fake("exit 1");
+        assert_eq!(login_shell(&r, "me"), None);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

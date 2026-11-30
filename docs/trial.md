@@ -143,7 +143,7 @@ The script does not get dfm's environment. It gets exactly these variables, sort
 | `USER` | `USER` from dfm's environment, else `LOGNAME`, else the output of `id -un`. |
 | `LOGNAME` | `LOGNAME` from dfm's environment, else the `USER` value. |
 | `TMPDIR` | dfm's `TMPDIR` when it is absolute, else `getconf DARWIN_USER_TEMP_DIR`. Canonicalized, because the sandbox matches real paths. |
-| `SHELL` | The account's login shell (`UserShell` from the directory service) when it is an absolute path without whitespace. Else dfm's `SHELL` when absolute, else `/bin/sh`. |
+| `SHELL` | The account's login shell (`UserShell` from the directory service, read with `dscl` through the runner: 10 s, 4 KiB of output) when it is an absolute path without whitespace. Else dfm's `SHELL` when absolute, else `/bin/sh`. |
 | `PATH` | The runner's fixed path. |
 | `LANG`, `LC_ALL`, `ZDOTDIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `XDG_BIN_HOME` | Copied from dfm's environment when set and not empty. |
 | `TERM` | Copied with `--tty` only. |
