@@ -1466,7 +1466,7 @@ fn purge_keeps_a_package_another_trial_uses() {
 }
 
 #[test]
-fn purge_pins_the_preview_and_only_removes_the_mise_version_the_trial_installed() {
+fn purge_pins_the_preview_to_the_installed_mise_versions() {
     let fx = Fx::new();
     fx.mise_trial();
     let o = fx.purge(&["trial-duckdb", "--preview"]);
@@ -1478,14 +1478,13 @@ fn purge_pins_the_preview_and_only_removes_the_mise_version_the_trial_installed(
     let o = fx.purge_approved("trial-duckdb");
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
     assert!(
-        fx.log().contains("mise uninstall duckdb@2.0.0 |"),
+        fx.log()
+            .contains("mise uninstall duckdb@2.0.0 duckdb@3.0.0 |"),
         "{}",
         fx.log()
     );
-    assert_eq!(
-        fs::read_to_string(fx.fake.path().join("installed-mise")).unwrap(),
-        "duckdb 3.0.0\n"
-    );
+    let db = fs::read_to_string(fx.fake.path().join("installed-mise")).unwrap();
+    assert_eq!(db.trim(), "");
 }
 
 #[test]
@@ -1892,6 +1891,50 @@ fn purge_removes_the_one_installed_version_of_a_rolled_mise_trial() {
     assert!(fx.entries("trials").is_empty());
 }
 
+/// `packages --update` installs a newer version beside the trial's (docs/toolchains.md). The
+/// tool was absent before the trial and no other trial uses it, so every version the selector
+/// matches arrived after the trial began.
+#[test]
+fn purge_removes_every_mise_version_that_arrived_since_the_trial() {
+    let fx = Fx::new();
+    fx.mise_trial();
+    fx.marker("installed-mise", "duckdb 2.0.0\nduckdb 2.1.0\n");
+    let o = fx.purge(&["trial-duckdb", "--preview"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let t = text(&o.stdout);
+    assert!(
+        t.contains(
+            "action: uninstall mise/v1 duckdb (trial version 2.0.0; installed: 2.0.0, 2.1.0)"
+        ),
+        "{t}"
+    );
+    let o = fx.purge(&["trial-duckdb", "--yes-plan", &digest_of(&o)]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        fx.log()
+            .contains("mise uninstall duckdb@2.0.0 duckdb@2.1.0 |"),
+        "{}",
+        fx.log()
+    );
+    let db = fs::read_to_string(fx.fake.path().join("installed-mise")).unwrap();
+    assert_eq!(db.trim(), "");
+    assert!(fx.entries("trials").is_empty());
+
+    // Two updates replaced the trial's version: neither left is the trial's, both are removed.
+    let fx = Fx::new();
+    fx.mise_trial();
+    fx.marker("installed-mise", "duckdb 2.1.0\nduckdb 2.2.0\n");
+    let o = fx.purge_approved("trial-duckdb");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        fx.log()
+            .contains("mise uninstall duckdb@2.1.0 duckdb@2.2.0 |"),
+        "{}",
+        fx.log()
+    );
+    assert!(fx.entries("trials").is_empty());
+}
+
 #[test]
 fn a_purge_that_cannot_tell_the_trial_version_changes_nothing_and_names_the_uninstall() {
     let fx = Fx::new();
@@ -1921,19 +1964,6 @@ fn a_purge_that_cannot_tell_the_trial_version_changes_nothing_and_names_the_unin
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
     assert!(!config.exists());
     assert!(fx.entries("trials").is_empty());
-
-    let fx = Fx::new();
-    fx.mise_trial();
-    fx.marker("installed-mise", "duckdb 2.1.0\nduckdb 2.2.0\n");
-    let o = fx.purge(&["trial-duckdb", "--preview"]);
-    assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
-    assert!(
-        stderr(&o).contains("run mise uninstall duckdb@2.1.0 duckdb@2.2.0, then"),
-        "{}",
-        stderr(&o)
-    );
-    assert!(!fx.log().contains("mise uninstall"), "{}", fx.log());
-    assert_eq!(fx.entries("trials").len(), 1);
 }
 
 #[test]

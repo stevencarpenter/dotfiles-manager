@@ -142,12 +142,13 @@ Use --file <HOME-relative-file> to include a specific file from a pre-existing d
 with gitleaks first. Nothing is committed. See docs/adopt.md.
 
 purge ends a trial that is not adopted (the trial id, or the tool of a trial-<tool> id). It
-uninstalls the package the trial installed (or the one version an update replaced it with) and
-the Homebrew dependencies that install added when no installed formula and no other trial needs
-them, removes each recorded configuration and data path that was absent before the trial (a
-directory with its tree, without following a link), and removes the trial record. A tool or path
-that existed before the trial is kept. When several versions are installed and none is only the
-trial's, it changes nothing and exits 3 with the uninstall command. With --yes-plan it journals
+uninstalls the package the trial installed (for mise every version its selector matches, an
+update's included; for Homebrew the rack when it holds one version) and the Homebrew
+dependencies that install added when no installed formula and no other trial needs them, removes
+each recorded configuration and data path that was absent before the trial (a directory with its
+tree, without following a link), and removes the trial record. A tool or path that existed
+before the trial is kept. When a Homebrew rack holds several versions, or a mise version is not
+exact, it changes nothing and exits 3 with the uninstall command. With --yes-plan it journals
 each step and writes a receipt. See docs/purge.md.
 
 services is apply over the service resources only (launchd-agent/v1, brew-service/v1): every other

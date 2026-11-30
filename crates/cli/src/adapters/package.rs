@@ -1660,13 +1660,15 @@ pub fn removable_trial_version(adapter: &str, version: &str) -> bool {
     }
 }
 
-pub fn uninstall_version(
+/// Uninstalls every version in `versions` in one provider call: `brew uninstall` of the
+/// rack, or `mise uninstall` with each `<tool>@<version>`.
+pub fn uninstall_versions(
     runner: &Runner,
     adapter: &str,
     selector: &str,
-    version: &str,
+    versions: &[String],
 ) -> Result<(), Refusal> {
-    let (program, args, env) = uninstall_args(adapter, selector, version)?;
+    let (program, args, env) = uninstall_all(adapter, selector, versions)?;
     change(
         runner,
         program,
@@ -1676,25 +1678,37 @@ pub fn uninstall_version(
     )
 }
 
-/// The command a person runs to uninstall every version in `versions`, built as
-/// `uninstall_version` builds its own. `None` when no version can be uninstalled that way.
+/// The command a person runs to uninstall every version in `versions`, as
+/// `uninstall_versions` runs it. `None` when no version can be uninstalled that way.
 pub fn uninstall_command(adapter: &str, selector: &str, versions: &[String]) -> Option<String> {
-    let mut words: Vec<String> = Vec::new();
-    for v in versions {
-        let (program, args, _) = uninstall_args(adapter, selector, v).ok()?;
-        if words.is_empty() {
-            words.push(program.into());
-        }
-        for a in args {
-            if !words.contains(&a) {
-                words.push(a);
-            }
-        }
-    }
-    (!words.is_empty()).then(|| words.join(" "))
+    let (program, args, _) = uninstall_all(adapter, selector, versions).ok()?;
+    Some(
+        std::iter::once(program.to_string())
+            .chain(args)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 type Argv = (&'static str, Vec<String>, Vec<(String, String)>);
+
+fn uninstall_all(adapter: &str, selector: &str, versions: &[String]) -> Result<Argv, Refusal> {
+    let mut all: Option<Argv> = None;
+    for v in versions {
+        let (program, args, env) = uninstall_args(adapter, selector, v)?;
+        match &mut all {
+            None => all = Some((program, args, env)),
+            Some((_, words, _)) => {
+                for a in args {
+                    if !words.contains(&a) {
+                        words.push(a);
+                    }
+                }
+            }
+        }
+    }
+    all.ok_or_else(|| Refusal::new(Code::StateInvalid, "no version to uninstall"))
+}
 
 fn uninstall_args(adapter: &str, selector: &str, version: &str) -> Result<Argv, Refusal> {
     Ok(match adapter {

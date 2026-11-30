@@ -257,13 +257,12 @@ fn same_package(adapter: &str, a: &str, b: &str) -> bool {
     }
 }
 
-/// The version the successful trial installed, every matching version observed for this plan,
-/// and the version an uninstall removes (`None` when the step is not `Do`).
+/// The version the successful trial installed and every version the selector matched when this
+/// plan was made: a `Do` step uninstalls all of them.
 struct VersionEvidence {
     selector: String,
     version: String,
     installed: Vec<String>,
-    remove: Option<String>,
 }
 
 struct PackageItem {
@@ -289,28 +288,19 @@ impl PackageItem {
         version: &str,
     ) -> Result<Self, Refusal> {
         let installed = package::trial_versions(runner, adapter, selector)?;
-        // Trials update like adopted packages (`sync`'s brew upgrade, `packages --update`), so a
-        // single installed version stands for the trial's even when the update replaced it.
-        // Homebrew uninstalls the whole rack, so it needs that single version.
-        let remove = match installed.as_slice() {
-            [only] => Some(only.clone()),
-            _ if adapter != HOMEBREW && installed.iter().any(|v| v == version) => {
-                Some(version.to_string())
-            }
-            _ => None,
-        };
         let removable = |v: &str| package::removable_trial_version(adapter, v);
-        let (step, remove) = match remove {
-            _ if installed.is_empty() => (Step::Absent, None),
-            Some(r) if removable(version) && removable(&r) => (Step::Do, Some(r)),
-            Some(_) => (
-                Step::Keep("the provider supplied no exact removable version".into()),
-                None,
-            ),
-            None => (
-                Step::Keep("several versions are installed and none is only the trial's".into()),
-                None,
-            ),
+        // Trials update like adopted packages (`sync`'s brew upgrade, `packages --update`). The
+        // caller probes only a tool that was absent before the trial and that no other trial
+        // uses, so every version the selector matches arrived after the trial began, and mise
+        // removes each one. Homebrew uninstalls the whole rack, so it needs a single version.
+        let step = if installed.is_empty() {
+            Step::Absent
+        } else if adapter == HOMEBREW && installed.len() > 1 {
+            Step::Keep("several versions are installed and none is only the trial's".into())
+        } else if removable(version) && installed.iter().all(|v| removable(v)) {
+            Step::Do
+        } else {
+            Step::Keep("the provider supplied no exact removable version".into())
         };
         Ok(Self {
             name: name.into(),
@@ -319,7 +309,6 @@ impl PackageItem {
                 selector: selector.into(),
                 version: version.into(),
                 installed,
-                remove,
             }),
         })
     }
@@ -334,7 +323,7 @@ impl PackageItem {
     }
 
     fn json(&self) -> serde_json::Value {
-        json!({"name": self.name, "step": step_json(&self.step), "versions": self.evidence.as_ref().map(|v| json!({"selector": v.selector, "trial_version": v.version, "installed": v.installed, "remove": v.remove}))})
+        json!({"name": self.name, "step": step_json(&self.step), "versions": self.evidence.as_ref().map(|v| json!({"selector": v.selector, "trial_version": v.version, "installed": v.installed}))})
     }
 
     fn print(&self, out: &mut dyn Write, action: &str) -> std::io::Result<()> {
@@ -349,16 +338,14 @@ impl PackageItem {
         line(out, &what, &self.step)
     }
 
-    /// The selector and the version to uninstall, when the installed versions are still the
+    /// The selector and the versions to uninstall, when the installed versions are still the
     /// approved ones.
-    fn check_before(&self, runner: &Runner, adapter: &str) -> Result<(&str, &str), Refusal> {
+    fn check_before(&self, runner: &Runner, adapter: &str) -> Result<(&str, &[String]), Refusal> {
         let e = self
             .evidence
             .as_ref()
+            .filter(|_| self.step == Step::Do)
             .ok_or_else(|| Refusal::new(Code::StateInvalid, "uninstall lacks verified versions"))?;
-        let remove = e.remove.as_deref().ok_or_else(|| {
-            Refusal::new(Code::StateInvalid, "uninstall lacks a removable version")
-        })?;
         if package::trial_versions(runner, adapter, &e.selector)? != e.installed {
             return Err(Refusal::new(
                 Code::PlanStale,
@@ -368,7 +355,7 @@ impl PackageItem {
                 ),
             ));
         }
-        Ok((&e.selector, remove))
+        Ok((&e.selector, &e.installed))
     }
 
     fn check_after(&self, runner: &Runner, adapter: &str) -> Result<(), Refusal> {
@@ -376,13 +363,7 @@ impl PackageItem {
             .evidence
             .as_ref()
             .ok_or_else(|| Refusal::new(Code::StateInvalid, "uninstall lacks verified versions"))?;
-        let remaining: Vec<_> = e
-            .installed
-            .iter()
-            .filter(|v| Some(v.as_str()) != e.remove.as_deref())
-            .cloned()
-            .collect();
-        if package::trial_versions(runner, adapter, &e.selector)? != remaining {
+        if !package::trial_versions(runner, adapter, &e.selector)?.is_empty() {
             return Err(Refusal::new(
                 Code::IoFailed,
                 format!(
@@ -1888,8 +1869,8 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             && item.step == Step::Do
         {
             let failed = act("uninstall", adapter, &item.name, vec![], false, &|| {
-                let (selector, version) = item.check_before(&runner, adapter)?;
-                package::uninstall_version(&runner, adapter, selector, version)?;
+                let (selector, versions) = item.check_before(&runner, adapter)?;
+                package::uninstall_versions(&runner, adapter, selector, versions)?;
                 item.check_after(&runner, adapter)
             })?;
             if failed.is_some() {
