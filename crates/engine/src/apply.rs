@@ -590,6 +590,13 @@ pub fn check_journal_capacity(
     Ok(())
 }
 
+/// The open journal entry that holds a path: its id, and why `state resolve --as done` cannot
+/// settle it ([`recover::done_refused`]), worked out once from the journal that settling read.
+struct OpenPath {
+    id: String,
+    done_refused: Option<&'static str>,
+}
+
 struct Exec<'a, 'r> {
     run: &'a Run<'r>,
     plan: &'a Plan,
@@ -598,9 +605,9 @@ struct Exec<'a, 'r> {
     warnings: Vec<String>,
     /// Journal intents per planner journal id, so an id is never reused after a partial apply.
     attempts: BTreeMap<String, u32>,
-    /// Paths whose state is unknown (an interrupted or unconfirmed operation). Nothing more is
-    /// done to them in this run.
-    unknown_paths: BTreeMap<String, String>,
+    /// Paths whose state is unknown (an interrupted or unconfirmed operation), with the open
+    /// entry that holds each. Nothing more is done to them in this run.
+    unknown_paths: BTreeMap<String, OpenPath>,
     /// Resources with an `unknown` entry that has no intent record, so no path is known. Every
     /// operation of the resource is blocked. Resource name to journal id.
     unknown_resources: BTreeMap<String, String>,
@@ -699,12 +706,12 @@ impl Exec<'_, '_> {
         rfc3339(self.clock.get())
     }
 
-    /// The journal id that holds `abs` (or a descendant or ancestor of it) in an unknown state.
-    fn path_unknown(&self, abs: &str) -> Option<&str> {
+    /// The open entry that holds `abs` (or a descendant or ancestor of it) in an unknown state.
+    fn path_unknown(&self, abs: &str) -> Option<&OpenPath> {
         self.unknown_paths
             .iter()
             .find(|(u, _)| recover::related(u, abs))
-            .map(|(_, id)| id.as_str())
+            .map(|(_, open)| open)
     }
 
     fn abs(&self, rel: &str) -> Result<String, Refusal> {
@@ -882,17 +889,13 @@ impl Exec<'_, '_> {
     /// Blocks an operation whose path (or resource, for an entry with no recorded path) holds
     /// an `unknown` outcome that no probe settled.
     fn unknown_block(&self, op: &Operation, rel: &str, abs: &str) -> Result<(), Ended> {
-        if let Some(id) = self.path_unknown(abs) {
-            let entries = self.run.store.read_journal_lenient().unwrap_or_default();
-            let refused = dfm_model::state::unresolved(&entries)
-                .iter()
-                .find(|u| u.unknown.op_id == id)
-                .and_then(recover::done_refused);
+        if let Some(open) = self.path_unknown(abs) {
             return Err(blocked(
                 Code::OpInterrupted,
                 format!(
-                    "{rel}: operation {id} left it in an unknown state. Nothing was changed. {}",
-                    recover::fix_text(id, refused)
+                    "{rel}: operation {} left it in an unknown state. Nothing was changed. {}",
+                    open.id,
+                    recover::fix_text(&open.id, open.done_refused)
                 ),
             ));
         }
@@ -925,7 +928,13 @@ impl Exec<'_, '_> {
     /// is `unknown`, its path is blocked for the rest of the run, and it is not a plain failure.
     fn after_intent(&mut self, e: Refusal, id: &str, abs: &str) -> Ended {
         if e.code == Code::IoUnconfirmed {
-            self.unknown_paths.insert(abs.into(), id.into());
+            // No later operation of this run reads `done_refused`: an unknown outcome stops
+            // every further change.
+            let open = OpenPath {
+                id: id.into(),
+                done_refused: None,
+            };
+            self.unknown_paths.insert(abs.into(), open);
             Ended::Unknown(e, Some(id.into()))
         } else {
             Ended::Failed(e, Some(id.into()))
@@ -2396,7 +2405,11 @@ fn settle(ex: &mut Exec<'_, '_>) -> Result<(), Refusal> {
     for o in settled.open {
         if o.has_paths {
             for p in o.paths {
-                ex.unknown_paths.insert(p, o.id.clone());
+                let open = OpenPath {
+                    id: o.id.clone(),
+                    done_refused: o.done_refused,
+                };
+                ex.unknown_paths.insert(p, open);
             }
         } else {
             ex.unknown_resources.insert(o.resource, o.id);
