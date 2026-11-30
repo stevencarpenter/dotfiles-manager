@@ -1972,7 +1972,9 @@ fn git_with(
     a: &[&str],
     extra: Option<(String, String)>,
 ) -> Result<String, (String, bool)> {
-    let mut all = args(&["-C", &dir.display().to_string()]);
+    // Sync's pins (docs/sync.md): no hooks, no fsmonitor, objects checked on fetch, no redirect.
+    let mut all = args(&crate::sync_cmd::GIT_SETTINGS);
+    all.extend(args(&["-C", &dir.display().to_string()]));
     all.extend(args(a));
     let ceiling: Vec<(String, String)> = dir
         .parent()
@@ -1984,6 +1986,10 @@ fn git_with(
             )
         })
         .into_iter()
+        .chain([(
+            "GIT_ALLOW_PROTOCOL".to_string(),
+            crate::sync_cmd::REMOTE_PROTOCOLS.to_string(),
+        )])
         .chain(extra)
         .collect();
     let out = call(env.provider, "git", &all, &ceiling, env.timeouts.short)?;
@@ -2601,7 +2607,7 @@ mod tests {
             fs::write(
                 path,
                 format!(
-                    "#!/bin/sh\nPATH=/usr/bin:/bin\nst={st}\nprintf '%s %s | auto=%s deps=%s analytics=%s sock=%s\\n' {name} \"$*\" \"${{HOMEBREW_NO_AUTO_UPDATE:-unset}}\" \"${{HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK:-unset}}\" \"${{HOMEBREW_NO_ANALYTICS:-unset}}\" \"${{SSH_AUTH_SOCK:-unset}}\" >> {log}\n{body}\n",
+                    "#!/bin/sh\nPATH=/usr/bin:/bin\nst={st}\nwhile [ \"$1\" = -c ]; do shift 2; done\nprintf '%s %s | auto=%s deps=%s analytics=%s sock=%s\\n' {name} \"$*\" \"${{HOMEBREW_NO_AUTO_UPDATE:-unset}}\" \"${{HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK:-unset}}\" \"${{HOMEBREW_NO_ANALYTICS:-unset}}\" \"${{SSH_AUTH_SOCK:-unset}}\" >> {log}\n{body}\n",
                     st = self.root.join("st").display(),
                     log = log.display(),
                 ),

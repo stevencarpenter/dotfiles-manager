@@ -54,7 +54,7 @@ const MAX_STDOUT: usize = 16 << 20;
 /// drops every `objects/info/http-alternates` and `objects/info/alternates` entry of a dumb-HTTP
 /// server (git's `is_alternate_allowed`, http-walker.c, admits one only under
 /// `followRedirects=true`), so a server without smart HTTP cannot send the fetch elsewhere.
-const GIT_SETTINGS: [&str; 14] = [
+pub(crate) const GIT_SETTINGS: [&str; 14] = [
     "-c",
     "http.followRedirects=false",
     "-c",
@@ -70,6 +70,14 @@ const GIT_SETTINGS: [&str; 14] = [
     "-c",
     "core.eol=lf",
 ];
+
+/// The transports of a fetch from a remote: `https` and `ssh`, and `file` in the isolated build,
+/// for the tests' local remotes.
+pub(crate) const REMOTE_PROTOCOLS: &str = if cfg!(feature = "test-isolation") {
+    "https:ssh:file"
+} else {
+    "https:ssh"
+};
 
 pub struct Args {
     apply: apply_cmd::Args,
@@ -165,14 +173,9 @@ impl Git {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
         };
-        let remote = if cfg!(feature = "test-isolation") {
-            "https:ssh:file"
-        } else {
-            "https:ssh"
-        };
         Git {
             runner,
-            remote: env(remote),
+            remote: env(REMOTE_PROTOCOLS),
             local: env("file"),
         }
     }

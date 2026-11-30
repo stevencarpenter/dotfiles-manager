@@ -4715,6 +4715,25 @@ fn a_checkout_whose_configuration_runs_a_command_is_blocked_before_the_fetch() {
     assert_eq!(git(&copy, &["rev-parse", "--short", "HEAD"]), before);
 }
 
+/// The checkout updater runs git with sync's pins (docs/sync.md): a hook in the copy does not run
+/// when the fast-forward merges.
+#[test]
+fn the_checkout_updater_runs_no_hook_of_the_copy() {
+    let u = Up::new(r#"["checkouts"]"#);
+    let tool = Remote::new(u.fake.path(), "tool");
+    let (copy, before) = cloned_checkout(&u, &tool);
+    let ran = u.st("hook-ran");
+    let hook = copy.join(".git/hooks/post-merge");
+    fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let o = u.sync(&[]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains("  updated checkouts"), "{s}");
+    assert_ne!(git(&copy, &["rev-parse", "--short", "HEAD"]), before);
+    assert!(!ran.exists(), "the copy's post-merge hook ran");
+}
+
 /// The owner's `url.*.insteadOf` rewrites the declared url and the upstream alike, so the
 /// checkout is pulled; the rewrite is the owner's intent (Codex #102).
 #[test]
