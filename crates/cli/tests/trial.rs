@@ -1981,18 +1981,28 @@ fn a_purge_that_cannot_tell_the_trial_version_changes_nothing_and_names_the_unin
     let e = stderr(&o);
     assert!(e.contains("E_CONFLICT"), "{e}");
     assert!(e.contains("installed: 1.1.0, 1.2.0"), "{e}");
-    assert!(
-        e.contains(
-            "run brew uninstall --formula homebrew/core/atuin, then run dfm purge trial-atuin again"
-        ),
-        "{e}"
-    );
+    let fix = "run brew uninstall --formula --force homebrew/core/atuin, then run dfm purge trial-atuin again";
+    assert!(e.contains(fix), "{e}");
     let o = fx.purge(&["atuin", "--yes-plan", &digest_of(&o)]);
     assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
     assert!(!fx.log().contains("uninstall"), "{}", fx.log());
     assert_eq!(fx.entries("trials").len(), 1);
     assert!(config.exists());
-    fs::remove_dir_all(fx.cellar("atuin")).unwrap();
+    let printed = fix
+        .strip_prefix("run brew ")
+        .unwrap()
+        .split(", then")
+        .next()
+        .unwrap();
+    let ran = Command::new(fx.bin().join("brew"))
+        .args(printed.split(' '))
+        .status()
+        .unwrap();
+    assert!(ran.success());
+    assert!(
+        !fx.cellar("atuin").exists(),
+        "one command removes every keg"
+    );
     let o = fx.purge_approved("atuin");
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
     assert!(!config.exists());

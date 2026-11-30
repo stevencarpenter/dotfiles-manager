@@ -1667,8 +1667,13 @@ pub fn uninstall_versions(
     )
 }
 
+/// The command a person runs to uninstall every version in `versions`. For Homebrew it adds
+/// `--force`, which removes every keg of the rack: without it `brew uninstall` removes one.
 pub fn uninstall_command(adapter: &str, selector: &str, versions: &[String]) -> Option<String> {
-    let (program, args, _) = uninstall_all(adapter, selector, versions).ok()?;
+    let (program, mut args, _) = uninstall_all(adapter, selector, versions).ok()?;
+    if adapter == HOMEBREW {
+        args.insert(2, "--force".into());
+    }
     Some(
         std::iter::once(program.to_string())
             .chain(args)
