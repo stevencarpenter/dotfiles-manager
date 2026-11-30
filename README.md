@@ -117,7 +117,7 @@ Environment variables of the gate:
 
 ### Fixture checker
 
-`scripts/check_examples.py` uses Python 3.14 and the standard library. It checks TOML syntax, document shapes, local references, source containment, resource IDs, policy pointers and acceptance-fixture structure. It reports 15 manifests, 8 modules and 16 acceptance-case definitions, rejects nine malformed variants and accepts one profile without overrides. It does not run composition, evaluate the case expectations, contact package managers or vaults, or touch a live HOME. `cargo test -p dfm-cli --test resolver` executes the 16 cases against in-memory copies.
+`scripts/check_examples.py` uses Python 3.14 and the standard library. It checks TOML syntax, document shapes, local references, source containment, resource IDs, policy pointers and acceptance-fixture structure. It reports 20 manifests, 10 modules and 16 acceptance-case definitions, rejects nine malformed variants and accepts one profile without overrides. It does not run composition, evaluate the case expectations, contact package managers or vaults, or touch a live HOME. `cargo test -p dfm-cli --test resolver` executes the 16 cases against in-memory copies.
 
 ### Hosted CI
 
