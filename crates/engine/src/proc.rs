@@ -9,7 +9,9 @@
 //! period, then SIGKILL. `run` returns within the timeout plus three grace periods whatever the
 //! child and its descendants do: a process that keeps the inherited pipes open after the child
 //! exited, or a child that closed them but ignores SIGTERM, gets the same SIGTERM, grace,
-//! SIGKILL sequence. The caller decides what the output means. Nothing here prints or persists
+//! SIGKILL sequence. Before the handlers are installed, the signals go to the child alone, and
+//! only until it is reaped: a descendant that holds the pipes then keeps them until it exits or
+//! the bound elapses. The caller decides what the output means. Nothing here prints or persists
 //! a byte of it.
 
 use crate::signal;
@@ -331,10 +333,10 @@ impl Runner {
         let mut pipes = Pipes::new(out_rx, err_rx);
         let ended_early = matches!(end, End::TimedOut | End::Stopped(_));
         if !ended_early && !settled(&mut child, &mut pipes, &mut fed, self.grace, true) {
-            target.kill(true);
+            target.kill(&mut child, true);
         }
         if !settled(&mut child, &mut pipes, &mut fed, self.grace, false) {
-            target.kill(false);
+            target.kill(&mut child, false);
         }
         if !settled(&mut child, &mut pipes, &mut fed, self.grace, false) {
             // Still there after SIGKILL: a process left the group, or the child cannot die. The
@@ -423,7 +425,7 @@ impl Runner {
             // The group id is not reused while a member lives, so a group that is already
             // empty only makes `kill` fail.
             reaped(&mut child, self.grace);
-            target.kill(false);
+            target.kill(&mut child, false);
             // A leader that survives SIGKILL is left as it is; the end is reported anyway.
             reaped(&mut child, self.grace);
         }
@@ -455,7 +457,12 @@ struct Target {
 }
 
 impl Target {
-    fn kill(self, term: bool) {
+    /// A child that shares the manager's group and is already reaped gets no signal: its pid
+    /// may name another process by now. Its descendants are out of reach in either case.
+    fn kill(self, child: &mut Child, term: bool) {
+        if !self.group && matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         signal::kill_child(self.pid, self.group, term);
     }
 }
@@ -641,16 +648,16 @@ fn wait(child: &mut Child, target: Target, timeout: Duration) -> End {
             }
             Ok(None) => {}
             Err(_) => {
-                target.kill(false);
+                target.kill(child, false);
                 return End::Signaled;
             }
         }
         if let Some(stop) = signal::requested() {
-            target.kill(true);
+            target.kill(child, true);
             return End::Stopped(stop);
         }
         if started.elapsed() >= timeout {
-            target.kill(true);
+            target.kill(child, true);
             return End::TimedOut;
         }
         std::thread::sleep(POLL);
@@ -672,4 +679,49 @@ pub fn passthrough(prefixes: &[&str]) -> Vec<(String, String)> {
 /// The directory under `cache_dir` a child runs in (`Platform::cache_dir()/run`).
 pub fn run_dir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("run")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SLEEPER: &str = "DFM_PROC_TEST_SLEEPER";
+
+    /// With [`SLEEPER`] set, stands in for an unrelated process until it is ended.
+    #[test]
+    fn sleeper() {
+        if std::env::var_os(SLEEPER).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[test]
+    fn a_reaped_child_in_the_managers_group_is_not_signalled() {
+        let exe = std::env::current_exe().unwrap();
+        let start = |sleep: bool| {
+            let mut c = Command::new(&exe);
+            c.args(["--exact", "proc::tests::sleeper"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if sleep {
+                c.env(SLEEPER, "1");
+            }
+            c.spawn().unwrap()
+        };
+        let mut child = start(false);
+        child.wait().unwrap();
+        // Once reaped, the child's pid can name another process: `other` takes that role.
+        let mut other = start(true);
+        let target = Target {
+            pid: other.id(),
+            group: false,
+        };
+        target.kill(&mut child, true);
+        target.kill(&mut child, false);
+        std::thread::sleep(Duration::from_millis(300));
+        let alive = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(alive, "a process with the reaped child's pid was signalled");
+    }
 }
