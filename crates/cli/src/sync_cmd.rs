@@ -2786,10 +2786,12 @@ fn upgrade(
                 guard.since.insert(i);
                 let (tx, seam, env) = (tx.clone(), dfm_engine::signal::seam(), &env);
                 s.spawn(move || {
-                    seam.adopt();
                     let clock = Instant::now();
                     let started_at = updater::now();
+                    // Every step that can panic is inside: this thread holds a sender, so a
+                    // worker that ended without its row would leave it waiting forever.
                     let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        seam.adopt();
                         updater::run(u, env)
                     }))
                     .unwrap_or_else(|_| updater::Row::panicked(u, started_at));
