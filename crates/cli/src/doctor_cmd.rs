@@ -863,9 +863,6 @@ fn adopt_fix(e: &JournalEntry) -> String {
     )
 }
 
-/// The fix for an open or unknown entry of a trial install, a script trial run or a purge
-/// uninstall (docs/trial.md, docs/purge.md). Its intent names no path, so neither apply nor
-/// recovery settles it. `None` for any other entry.
 fn pathless_fix(e: &JournalEntry) -> Option<String> {
     let run_of = |prefix: &str| {
         e.op_id

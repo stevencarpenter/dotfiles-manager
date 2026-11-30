@@ -70,7 +70,6 @@ fn a_claim_below_a_file_or_a_link_loop_is_an_unsafe_parent() {
             e.detail.contains("not a directory or is a link loop"),
             "{e}"
         );
-        // Stored paths and writes keep one code.
         assert_eq!(
             s.check_claim(path).unwrap_err().code,
             Code::StateInvalid,

@@ -1954,7 +1954,6 @@ fn recovery_settles_an_interrupted_adopt_file_by_what_is_at_the_path() {
 #[test]
 fn recovery_owns_the_link_of_an_adopt_file_that_ended_after_the_rename() {
     use dfm_model::state::{Recovery, RecoveryOutput};
-    // A crash after the rename and before the ledger write leaves only the intent.
     let s = setup();
     let (_, root) = adopt_file_op(&s);
     let link = format!("{root}/x");
@@ -4414,7 +4413,6 @@ fn a_merge_that_crashed_with_only_its_intent_blocks_its_path_until_resolved_fail
         assert_eq!(rep.operations[0].status, Status::Blocked, "run {run}");
         let stopped = rep.stopped.unwrap();
         assert_eq!(stopped.code, Code::OpInterrupted, "run {run}");
-        // `--as done` cannot succeed for it, so the fix offers only `--as failed`.
         assert!(
             stopped.detail.contains("--as failed") && !stopped.detail.contains("--as done"),
             "run {run}: {}",

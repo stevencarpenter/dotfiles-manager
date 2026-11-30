@@ -430,8 +430,6 @@ mod tests {
         assert!(visible.contains(&"completions".to_string()));
     }
 
-    /// `dfm --help` is the full command reference: every visible long flag of a command is in
-    /// that command's usage lines.
     #[test]
     fn the_usage_text_names_every_visible_flag() {
         let usage = crate::HELP.split("\n\n").nth(1).expect("the usage block");

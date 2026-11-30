@@ -590,8 +590,6 @@ pub fn check_journal_capacity(
     Ok(())
 }
 
-/// The open journal entry that holds a path: its id, and why `state resolve --as done` cannot
-/// settle it ([`recover::done_refused`]), worked out once from the journal that settling read.
 struct OpenPath {
     id: String,
     done_refused: Option<&'static str>,
@@ -605,8 +603,6 @@ struct Exec<'a, 'r> {
     warnings: Vec<String>,
     /// Journal intents per planner journal id, so an id is never reused after a partial apply.
     attempts: BTreeMap<String, u32>,
-    /// Paths whose state is unknown (an interrupted or unconfirmed operation), with the open
-    /// entry that holds each. Nothing more is done to them in this run.
     unknown_paths: BTreeMap<String, OpenPath>,
     /// Resources with an `unknown` entry that has no intent record, so no path is known. Every
     /// operation of the resource is blocked. Resource name to journal id.
@@ -706,7 +702,6 @@ impl Exec<'_, '_> {
         rfc3339(self.clock.get())
     }
 
-    /// The open entry that holds `abs` (or a descendant or ancestor of it) in an unknown state.
     fn path_unknown(&self, abs: &str) -> Option<&OpenPath> {
         self.unknown_paths
             .iter()
@@ -928,8 +923,6 @@ impl Exec<'_, '_> {
     /// is `unknown`, its path is blocked for the rest of the run, and it is not a plain failure.
     fn after_intent(&mut self, e: Refusal, id: &str, abs: &str) -> Ended {
         if e.code == Code::IoUnconfirmed {
-            // No later operation of this run reads `done_refused`: an unknown outcome stops
-            // every further change.
             let open = OpenPath {
                 id: id.into(),
                 done_refused: None,

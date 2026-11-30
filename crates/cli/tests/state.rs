@@ -2064,7 +2064,6 @@ fn recover_and_doctor_advise_only_failed_for_an_entry_without_a_fingerprint() {
         ],
     );
     assert_eq!(o.status.signal(), Some(6));
-    // A sensitive output (a settings merge, a rendered template) records no fingerprint.
     let j = state(h.path()).join("journal.jsonl");
     let mut lines: Vec<serde_json::Value> = fs::read_to_string(&j)
         .unwrap()

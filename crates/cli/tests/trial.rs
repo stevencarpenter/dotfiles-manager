@@ -280,7 +280,6 @@ fn a_new_tool_is_installed_and_the_trial_record_survives_the_process() {
     let t = text(&o.stdout);
     assert!(t.contains("OK      D_TRIAL trial"), "{t}");
     assert!(t.contains("trials/trial-atuin"), "{t}");
-    // A second trial of the same tool is refused at the preview, before any probe or write.
     for last in [&["--preview"][..], &["--yes-plan", &digest]] {
         let o = fx.trial(&[&["atuin", "--provider", BREW][..], last].concat());
         assert_eq!(code(&o), 3, "{}", stderr(&o));
@@ -1836,10 +1835,7 @@ fn purge_refuses_a_trial_recorded_for_another_machine() {
     assert!(fx.cellar("atuin").exists());
 }
 
-// ---- purge after a rolling update (trials update like adopted packages) ---------------------
-
 impl Fx {
-    /// `brew upgrade` replaced the keg of `name`: the rack now holds `to` instead of `from`.
     fn roll_keg(&self, name: &str, from: &str, to: &str) {
         let rack = self.cellar(name);
         fs::rename(rack.join(from), rack.join(to)).unwrap();
@@ -1891,8 +1887,6 @@ fn purge_removes_the_one_installed_version_of_a_rolled_mise_trial() {
     assert!(fx.entries("trials").is_empty());
 }
 
-/// `brew uninstall` removes the rack whatever its one version is called, so a cask that Homebrew
-/// keeps as `latest` is removed like any other single version.
 #[test]
 fn purge_removes_a_single_homebrew_version_that_is_not_exact() {
     let fx = Fx::new();
@@ -1915,8 +1909,6 @@ fn purge_removes_a_single_homebrew_version_that_is_not_exact() {
     assert!(fx.entries("trials").is_empty());
 }
 
-/// A mise version that names no exact install cannot be passed to `mise uninstall`, so the
-/// purge changes nothing and names the manual fix.
 #[test]
 fn a_mise_version_that_is_not_exact_blocks_the_purge() {
     for odd in ["nightly", "temurin-21.0.5"] {
@@ -1937,9 +1929,6 @@ fn a_mise_version_that_is_not_exact_blocks_the_purge() {
     }
 }
 
-/// `packages --update` installs a newer version beside the trial's (docs/toolchains.md). The
-/// tool was absent before the trial and no other trial uses it, so every version the selector
-/// matches arrived after the trial began.
 #[test]
 fn purge_removes_every_mise_version_that_arrived_since_the_trial() {
     let fx = Fx::new();
@@ -1966,7 +1955,6 @@ fn purge_removes_every_mise_version_that_arrived_since_the_trial() {
     assert_eq!(db.trim(), "");
     assert!(fx.entries("trials").is_empty());
 
-    // Two updates replaced the trial's version: neither left is the trial's, both are removed.
     let fx = Fx::new();
     fx.mise_trial();
     fx.marker("installed-mise", "duckdb 2.1.0\nduckdb 2.2.0\n");
@@ -2004,7 +1992,6 @@ fn a_purge_that_cannot_tell_the_trial_version_changes_nothing_and_names_the_unin
     assert!(!fx.log().contains("uninstall"), "{}", fx.log());
     assert_eq!(fx.entries("trials").len(), 1);
     assert!(config.exists());
-    // Once the person uninstalls it, the package is absent and the trial ends.
     fs::remove_dir_all(fx.cellar("atuin")).unwrap();
     let o = fx.purge_approved("atuin");
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
@@ -2066,7 +2053,6 @@ fn doctor_names_the_trial_or_purge_fix_for_an_intent_that_no_apply_settles() {
         .output()
         .unwrap();
     assert!(!o.status.success(), "{}", text(&o.stdout));
-    // A script trial run and a purge uninstall leave the same pathless intent.
     let path = fx.state().join("journal.jsonl");
     let install = fx.journal().remove(0);
     let mut journal = fs::read_to_string(&path).unwrap();
@@ -2105,7 +2091,6 @@ fn doctor_names_the_trial_or_purge_fix_for_an_intent_that_no_apply_settles() {
     }
     assert!(fix("install").contains("dfm purge trial-atuin"));
     assert!(fix("uninstall").contains("Run `dfm purge trial-atuin` again"));
-    // The purge the fix names runs beside the open entries.
     let o = fx.purge(&["trial-atuin", "--preview"]);
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
 }
@@ -2127,7 +2112,6 @@ fn a_taken_trial_id_is_refused_at_the_preview_with_the_fix_its_record_allows() {
         "{}",
         text(&o.stdout)
     );
-    // An adopted record stays, and purge refuses it: only another id helps.
     let path = fx.state().join("trials/trial-atuin.json");
     let mut t = fx.json(&path);
     t["adopted"] = serde_json::json!({"op_id": "adopt-1-2", "module": "extra", "at_unix_ns": 9});

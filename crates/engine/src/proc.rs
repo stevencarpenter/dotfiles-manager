@@ -687,7 +687,6 @@ mod tests {
 
     const SLEEPER: &str = "DFM_PROC_TEST_SLEEPER";
 
-    /// With [`SLEEPER`] set, stands in for an unrelated process until it is ended.
     #[test]
     fn sleeper() {
         if std::env::var_os(SLEEPER).is_some() {
@@ -710,7 +709,6 @@ mod tests {
         };
         let mut child = start(false);
         child.wait().unwrap();
-        // Once reaped, the child's pid can name another process: `other` takes that role.
         let mut other = start(true);
         let target = Target {
             pid: other.id(),

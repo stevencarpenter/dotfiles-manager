@@ -804,9 +804,6 @@ fn minimal_toolchain(dest: &Path) -> String {
     version
 }
 
-/// Copies the regular files of the repository working tree, skipping build output and tool
-/// caches. A socket or FIFO that a local tool left in the tree (such as a code index daemon's
-/// socket) cannot be copied, so only regular files and directories are copied.
 fn copy_repo(from: &Path, to: &Path) {
     const SKIP: [&str; 12] = [
         ".git",

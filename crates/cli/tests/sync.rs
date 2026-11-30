@@ -206,8 +206,6 @@ impl Fx {
         let Ok(dir) = fs::read_dir(self.h(".local/state/dotfiles-manager/state/receipts")) else {
             return Vec::new();
         };
-        // A receipt is written to a hidden temporary name first and then renamed, so a poll
-        // while a run writes can list a partial temporary file, or one that is gone by the read.
         let mut v: Vec<serde_json::Value> = dir
             .map(|e| e.unwrap())
             .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
@@ -4723,8 +4721,6 @@ fn a_checkout_whose_configuration_runs_a_command_is_blocked_before_the_fetch() {
     assert_eq!(git(&copy, &["rev-parse", "--short", "HEAD"]), before);
 }
 
-/// The checkout updater runs git with sync's pins (docs/sync.md): a hook in the copy does not run
-/// when the fast-forward merges.
 #[test]
 fn the_checkout_updater_runs_no_hook_of_the_copy() {
     let u = Up::new(r#"["checkouts"]"#);
@@ -4767,8 +4763,6 @@ fn an_insteadof_rule_of_the_owner_rewrites_the_declared_url_too() {
     assert_eq!(git(&copy, &["rev-parse", "--short", "HEAD"]), after);
 }
 
-/// An owner's `url.*.insteadOf` rule that adds a token keeps the repository: the checkout is not
-/// blocked as another url, and the token reaches neither the output nor a receipt.
 #[test]
 fn a_token_that_an_insteadof_rule_adds_is_never_printed_or_recorded() {
     let u = Up::new(r#"["checkouts"]"#);
@@ -4776,7 +4770,6 @@ fn a_token_that_an_insteadof_rule_adds_is_never_printed_or_recorded() {
     put(&tool.seed, "README", "v1\n");
     tool.push("v1");
     let declared = "https://example.invalid/o/tool";
-    // Cloned by hand, with the declared url as its remote: nothing can fetch from it.
     let copy = u.fx.h("x/tool");
     fs::create_dir_all(copy.parent().unwrap()).unwrap();
     git(
@@ -4793,7 +4786,6 @@ fn a_token_that_an_insteadof_rule_adds_is_never_printed_or_recorded() {
         ),
     );
     u.fx.upstream.push("declare the checkout");
-    // Port 9 refuses the connection, so the fetch fails at once and without a network.
     fs::write(
         u.fx.h(".gitconfig"),
         "[url \"https://x-access-token:s3cret-token@127.0.0.1:9/\"]\n\tinsteadOf = https://example.invalid/\n",
@@ -5087,8 +5079,6 @@ fn an_updater_whose_formulae_brew_does_not_touch_runs_beside_brew_upgrade() {
     in_order(&s, &["  current codex", "  pending brew"]);
 }
 
-/// A `git` first on the provider path that fails while `st/git-broken` exists, with one line in
-/// `st/git-refused` per refused call, and otherwise runs `/usr/bin/git`.
 fn breakable_git(u: &Up) {
     let p = u.fake.path().join("bin/git");
     fs::write(
@@ -5102,8 +5092,6 @@ fn breakable_git(u: &Up) {
     fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Runs `["brew", "codex"]` where codex runs beside brew's upgrade and ends while that upgrade
-/// breaks git, so both tracked-file reads after codex fail. Returns the standard output.
 fn codex_parked_beside_brew(git_stays_broken: bool) -> String {
     let u = Up::new(r#"["brew", "codex"]"#);
     breakable_git(&u);
@@ -5123,7 +5111,6 @@ fn codex_parked_beside_brew(git_stays_broken: bool) -> String {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    // Both reads after codex were refused: its row is parked until brew ends.
     let t0 = std::time::Instant::now();
     while fs::read_to_string(u.st("git-refused"))
         .unwrap_or_default()
@@ -5142,8 +5129,6 @@ fn codex_parked_beside_brew(git_stays_broken: bool) -> String {
     s
 }
 
-/// docs/upgrade.md, "Tracked files": a row whose reads fail while brew runs waits for brew to
-/// end, is read again then, and is recorded after brew's row.
 #[test]
 fn a_row_whose_tracked_read_fails_while_brew_runs_is_read_again_when_brew_ends() {
     let s = codex_parked_beside_brew(false);
@@ -5151,7 +5136,6 @@ fn a_row_whose_tracked_read_fails_while_brew_runs_is_read_again_when_brew_ends()
     in_order(&s, &["upgrade:\n", " brew ", "  current codex"]);
 }
 
-/// The same row, when git still fails after brew ended, fails with the cause.
 #[test]
 fn a_parked_row_that_still_cannot_be_read_after_brew_fails() {
     let s = codex_parked_beside_brew(true);
@@ -5202,8 +5186,6 @@ fn every_dependent_waits_for_brew_when_its_dependencies_cannot_be_read() {
     codex_waits_for_brew(&u);
 }
 
-/// An updater that ends blocked after a command ran is checked too: a `--version` that prints no
-/// version blocks the row, and the tracked file it changed fails it.
 #[test]
 fn a_blocked_updater_that_changed_a_tracked_file_fails_its_row() {
     let u = Up::new(r#"["claude"]"#);
@@ -5487,8 +5469,6 @@ fn a_refused_sync_runs_no_updater() {
     assert_eq!(u.log(), "");
 }
 
-/// docs/upgrade.md, "In sync" rule 3: a scope that fails after publication fails the run, and
-/// no updater runs.
 #[test]
 fn a_scope_that_fails_after_publication_runs_no_updater() {
     let u = Up::new(r#"["claude"]"#);
@@ -5806,7 +5786,6 @@ fn an_updater_that_asks_the_terminal_fails_instead_of_waiting() {
     assert!(stdout(&o).contains("upgrade: failed=1"), "{}", stdout(&o));
 }
 
-/// Replaces codex with one whose update waits until `st/release` exists (at most 30 s).
 fn gated_codex(u: &Up) {
     put(
         &u.fx
@@ -5821,7 +5800,6 @@ fn gated_codex(u: &Up) {
     );
 }
 
-/// Waits until `name`'s step receipt is written.
 fn wait_for_step(u: &Up, name: &str) {
     let t0 = std::time::Instant::now();
     let resource = format!("updater:{name}");
@@ -5833,9 +5811,6 @@ fn wait_for_step(u: &Up, name: &str) {
     }
 }
 
-/// docs/upgrade.md, "In sync" rule 10: an error of the step starts no more updaters, records the
-/// running ones and fails the step. side-channels conflicts with every updater, so it would
-/// start only after claude and codex.
 #[test]
 fn an_upgrade_step_error_starts_no_more_updaters_and_records_the_running_ones() {
     let u = Up::new(r#"["claude", "codex", "side-channels"]"#);
@@ -5864,8 +5839,6 @@ fn an_upgrade_step_error_starts_no_more_updaters_and_records_the_running_ones() 
     assert!(u.upgrade_receipts().is_empty());
 }
 
-/// A receipt that cannot be written halts the step; the warning of a row recorded before it
-/// still ends the output.
 #[test]
 fn a_halted_upgrade_step_keeps_the_warnings_of_the_rows_before_it() {
     let u = Up::new(r#"["claude", "codex"]"#);

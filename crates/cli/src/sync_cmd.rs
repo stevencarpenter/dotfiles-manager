@@ -71,8 +71,6 @@ pub(crate) const GIT_SETTINGS: [&str; 14] = [
     "core.eol=lf",
 ];
 
-/// The transports of a fetch from a remote: `https` and `ssh`, and `file` in the isolated build,
-/// for the tests' local remotes.
 pub(crate) const REMOTE_PROTOCOLS: &str = if cfg!(feature = "test-isolation") {
     "https:ssh:file"
 } else {
@@ -2788,8 +2786,6 @@ fn upgrade(
                 s.spawn(move || {
                     let clock = Instant::now();
                     let started_at = updater::now();
-                    // Every step that can panic is inside: this thread holds a sender, so a
-                    // worker that ended without its row would leave it waiting forever.
                     let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         seam.adopt();
                         updater::run(u, env)
@@ -2817,9 +2813,6 @@ fn upgrade(
             };
             let u = updaters[i];
             let stopped = dfm_engine::signal::requested().is_some();
-            // A blocked row is compared too: an updater can end blocked after its commands ran
-            // (a `--version` that printed nothing, one checkout pulled before another blocked).
-            // After a stop the runner starts no command, git included, so nothing is compared.
             if stopped {
                 guard.since.remove(&i);
             } else {
@@ -2930,7 +2923,6 @@ fn upgrade(
     });
     printed.warnings.extend(warnings.into_iter().flatten());
     if let Some(e) = halted {
-        // The rows recorded before the error keep their warnings.
         printed.incomplete_upgrade = true;
         return Err(e);
     }

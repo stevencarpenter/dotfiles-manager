@@ -394,7 +394,6 @@ fn call_at(
     ok: &[i32],
     dir: Option<&Path>,
 ) -> Result<Output, (String, bool)> {
-    // A note persists in receipts: a URL argument (`cargo install --git <url>`) loses its token.
     let what = std::iter::once(program.to_string())
         .chain(a.iter().map(|s| {
             if s.contains("://") {
@@ -1982,7 +1981,6 @@ fn git_with(
     a: &[&str],
     extra: Option<(String, String)>,
 ) -> Result<String, (String, bool)> {
-    // Sync's pins (docs/sync.md): no hooks, no fsmonitor, objects checked on fetch, no redirect.
     let mut all = args(&crate::sync_cmd::GIT_SETTINGS);
     all.extend(args(&["-C", &dir.display().to_string()]));
     all.extend(args(a));
@@ -2780,8 +2778,6 @@ mod tests {
         v
     }
 
-    /// A token in a remote url (an owner's `insteadOf` rule adds one) names no other repository,
-    /// and no note shows it.
     #[test]
     fn checkouts_never_shows_the_token_of_a_remote_url() {
         let mut t = T::new();

@@ -1644,17 +1644,13 @@ pub fn trial_versions(
     Ok(versions)
 }
 
-/// A floating mise label (`nightly`, `temurin-21.0.5`) cannot identify one installed version
-/// for purge. Homebrew needs no such check: `brew uninstall` removes the whole rack.
-pub fn removable_mise_version(version: &str) -> bool {
+pub fn exact_mise_version(version: &str) -> bool {
     version.as_bytes().first().is_some_and(u8::is_ascii_digit)
         && version
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c))
 }
 
-/// Uninstalls every version in `versions` in one provider call: `brew uninstall` of the
-/// rack, or `mise uninstall` with each `<tool>@<version>`.
 pub fn uninstall_versions(
     runner: &Runner,
     adapter: &str,
@@ -1671,8 +1667,6 @@ pub fn uninstall_versions(
     )
 }
 
-/// The command a person runs to uninstall every version in `versions`, as
-/// `uninstall_versions` runs it. `None` when no version can be uninstalled that way.
 pub fn uninstall_command(adapter: &str, selector: &str, versions: &[String]) -> Option<String> {
     let (program, args, _) = uninstall_all(adapter, selector, versions).ok()?;
     Some(
@@ -1733,7 +1727,7 @@ fn uninstall_args(adapter: &str, selector: &str, version: &str) -> Result<Argv, 
         }
         MISE => {
             let tool = tool_and_version(selector).0;
-            if !valid_name(tool) || !removable_mise_version(version) {
+            if !valid_name(tool) || !exact_mise_version(version) {
                 return Err(Refusal::new(
                     Code::StateInvalid,
                     "cannot uninstall a non-versioned mise selector",

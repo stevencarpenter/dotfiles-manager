@@ -801,8 +801,6 @@ impl Store {
                         return Err(outside());
                     }
                 }
-                // A file or a link loop where a parent directory should be: the path cannot be
-                // checked, as for a parent link that leaves HOME.
                 Err(e)
                     if matches!(
                         rustix::io::Errno::from_io_error(&e),

@@ -161,10 +161,6 @@ fn a_timeout_ends_the_child_and_reports_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Updaters run on several threads at once (`dfm sync`). A child started on one thread must not
-/// inherit the output pipes of a child another thread is starting at that moment: it would hold
-/// them open, and the other run would wait for an end of file that does not come until the
-/// first child exits.
 #[test]
 fn concurrent_runs_do_not_hold_each_others_pipes() {
     let d = scratch("concurrent");
@@ -194,8 +190,6 @@ fn concurrent_runs_do_not_hold_each_others_pipes() {
                     let t = Instant::now();
                     let out = r.run(&req(&[], None, 30));
                     let took = t.elapsed();
-                    // With the grace period of 200 ms, a short run whose pipes another child
-                    // holds ends with an error after three grace periods.
                     if !matches!(&out, Ok(o) if o.success()) || took >= Duration::from_secs(10) {
                         failures
                             .lock()
@@ -252,7 +246,6 @@ fn a_program_that_fails_its_checks_does_not_run() {
 #[test]
 fn output_over_the_cap_is_refused_and_stderr_is_bounded() {
     let d = scratch("cap");
-    // 1 MiB (16 pipe buffers) proves the drain and the cut. The timeout only bounds a hang.
     script(
         &d.join("bin"),
         "tool",
@@ -442,7 +435,6 @@ fn sleep_marker(whole: u32) -> String {
     format!("sleep {whole}.{}", std::process::id())
 }
 
-/// A `pgrep -f` pattern that matches the whole command line `cmd` and nothing longer.
 fn whole_command(cmd: &str) -> String {
     format!("^{}$", cmd.replace('.', "\\."))
 }

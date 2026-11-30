@@ -350,8 +350,6 @@ pub(crate) fn account_login_shell(runner: &Runner, user: &str) -> Option<String>
     login_shell(runner, user)
 }
 
-/// The login shell from the directory service, read through the runner with its timeout and
-/// output bound. `None` when the lookup fails or the value is not usable.
 fn login_shell(runner: &Runner, user: &str) -> Option<String> {
     let args = dfm_platform_macos::login_shell_args(user);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1511,7 +1509,6 @@ mod tests {
         };
         fake(r#"[ "$*" = ". -read /Users/me UserShell" ] && echo "UserShell: /bin/zsh""#);
         assert_eq!(login_shell(&r, "me").as_deref(), Some("/bin/zsh"));
-        // More output than the bound is no answer.
         fake("/usr/bin/head -c 8192 /dev/zero | /usr/bin/tr '\\0' x");
         assert_eq!(login_shell(&r, "me"), None);
         fake("exit 1");

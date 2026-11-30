@@ -81,32 +81,26 @@ enum Step<K = String> {
     Keep(K),
 }
 
-/// Why purge keeps the trial package or a dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PackageKeep {
-    /// Pre-existing, shared, or without the evidence to uninstall it: the trial still ends.
-    Other(String),
-    /// The installed versions do not say what to uninstall. Ending the trial would leave an
-    /// install that no later purge can remove, so the purge is refused.
-    Versions(VersionBlock),
+    Retained(String),
+    Unidentified(VersionBlock),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VersionBlock {
-    /// A Homebrew rack with more than one version: `brew uninstall` removes them all.
     Several,
-    /// A mise version that names no exact install (`nightly`, `temurin-21.0.5`).
     Inexact,
 }
 
 impl std::fmt::Display for PackageKeep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Other(why) => why,
-            Self::Versions(VersionBlock::Several) => {
+            Self::Retained(why) => why,
+            Self::Unidentified(VersionBlock::Several) => {
                 "several versions are installed and none is only the trial's"
             }
-            Self::Versions(VersionBlock::Inexact) => {
+            Self::Unidentified(VersionBlock::Inexact) => {
                 "the provider supplied no exact removable version"
             }
         })
@@ -191,11 +185,10 @@ impl Decision {
             .map_err(|e| Refusal::new(Code::IoFailed, format!("cannot digest the purge: {e}")))
     }
 
-    /// The refusal when the package is kept because its installed versions do not identify the
-    /// trial's: ending the trial then would leave an install that no purge can remove.
     fn version_blocked(&self) -> Option<Refusal> {
         let (adapter, item) = self.package.as_ref()?;
-        let (Step::Keep(why @ PackageKeep::Versions(_)), Some(e)) = (&item.step, &item.evidence)
+        let (Step::Keep(why @ PackageKeep::Unidentified(_)), Some(e)) =
+            (&item.step, &item.evidence)
         else {
             return None;
         };
@@ -292,8 +285,6 @@ fn same_package(adapter: &str, a: &str, b: &str) -> bool {
     }
 }
 
-/// The version the successful trial installed and every version the selector matched when this
-/// plan was made: a `Do` step uninstalls all of them.
 struct VersionEvidence {
     selector: String,
     version: String,
@@ -310,7 +301,7 @@ impl PackageItem {
     fn keep(name: &str, why: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            step: Step::Keep(PackageKeep::Other(why.into())),
+            step: Step::Keep(PackageKeep::Retained(why.into())),
             evidence: None,
         }
     }
@@ -323,26 +314,21 @@ impl PackageItem {
         version: &str,
     ) -> Result<Self, Refusal> {
         let installed = package::trial_versions(runner, adapter, selector)?;
-        // Trials update like adopted packages (`sync`'s brew upgrade, `packages --update`). The
-        // caller probes only a tool that was absent before the trial and that no other trial
-        // uses, so every version the selector matches arrived after the trial began, and mise
-        // removes each one. Homebrew uninstalls the whole rack, whatever its version is called,
-        // so it needs a single version.
         let step = if installed.is_empty() {
             Step::Absent
         } else if adapter == HOMEBREW {
             match installed.len() {
                 1 => Step::Do,
-                _ => Step::Keep(PackageKeep::Versions(VersionBlock::Several)),
+                _ => Step::Keep(PackageKeep::Unidentified(VersionBlock::Several)),
             }
         } else if [version]
             .into_iter()
             .chain(installed.iter().map(String::as_str))
-            .all(package::removable_mise_version)
+            .all(package::exact_mise_version)
         {
             Step::Do
         } else {
-            Step::Keep(PackageKeep::Versions(VersionBlock::Inexact))
+            Step::Keep(PackageKeep::Unidentified(VersionBlock::Inexact))
         };
         Ok(Self {
             name: name.into(),
@@ -371,8 +357,6 @@ impl PackageItem {
         line(out, &what, &self.step)
     }
 
-    /// The selector and the versions to uninstall, when the installed versions are still the
-    /// approved ones.
     fn check_before(&self, runner: &Runner, adapter: &str) -> Result<(&str, &[String]), Refusal> {
         let e = self
             .evidence

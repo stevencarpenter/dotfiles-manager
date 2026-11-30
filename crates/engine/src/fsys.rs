@@ -1390,8 +1390,6 @@ impl Lock {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                // The note names the last writer. When a shared lock is free, no writer holds
-                // the lock now: readers hold it, or the writer ended after the first try.
                 let detail = if file.try_lock_shared().is_ok() {
                     "another command holds the manager lock or has just released it; no writer holds it now".to_string()
                 } else {
@@ -1628,7 +1626,6 @@ mod tests {
             uid: std::fs::metadata(&root).unwrap().uid(),
         };
         let dir = Dir::open_plain(&root).unwrap();
-        // `b` sorts after `a`: a removal that checks as it goes empties `a` first.
         for (mode, why) in [(0o500, "mode 500"), (0o775, "mode 775")] {
             std::fs::set_permissions(tree.join("b"), std::fs::Permissions::from_mode(mode))
                 .unwrap();

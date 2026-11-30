@@ -195,8 +195,6 @@ pub fn parse_args(m: &clap::ArgMatches) -> Result<Args, Refusal> {
     })
 }
 
-/// Refuses a trial id that already has a record, before any probe and before the preview. An
-/// active trial ends with purge; an adopted record stays, so only another id helps.
 fn check_new_id(store: &Store, trial_id: &str) -> Result<(), Refusal> {
     let file = format!("{trial_id}.json");
     match store.load().trials.into_iter().find(|(n, _)| *n == file) {

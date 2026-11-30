@@ -1487,7 +1487,6 @@ fn a_second_run_completes_after_state_recover_settled_the_link() {
     let fx = Fx::new();
     fx.live(LIVE, TUICR);
     interrupted(&fx, "link-after-rename:abort");
-    // Recovery alone closes the engine's intent and records the owner of the link in place.
     let o = fx.run(&["state", "recover"]);
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), out(&o));
     assert!(fs::read_link(fx.h(LIVE)).is_ok());
