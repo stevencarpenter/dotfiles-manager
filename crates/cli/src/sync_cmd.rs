@@ -2926,11 +2926,13 @@ fn upgrade(
             }
         }
     });
+    printed.warnings.extend(warnings.into_iter().flatten());
     if let Some(e) = halted {
+        // The rows recorded before the error keep their warnings.
+        printed.incomplete_upgrade = true;
         return Err(e);
     }
     let operations: Vec<state::OperationRecord> = operations.into_iter().flatten().collect();
-    printed.warnings.extend(warnings.into_iter().flatten());
     // After the loop, so a copy that brew upgraded shows the version brew left. A stopped run
     // starts no more commands.
     let stopped = dfm_engine::signal::requested().is_some();

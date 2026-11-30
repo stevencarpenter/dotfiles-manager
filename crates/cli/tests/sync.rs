@@ -5688,6 +5688,61 @@ fn an_updater_that_asks_the_terminal_fails_instead_of_waiting() {
     assert!(stdout(&o).contains("upgrade: failed=1"), "{}", stdout(&o));
 }
 
+/// Replaces codex with one whose update waits until `st/release` exists (at most 30 s).
+fn gated_codex(u: &Up) {
+    put(
+        &u.fx
+            .home
+            .path()
+            .join(".codex/packages/standalone/current/bin"),
+        "codex",
+        &format!(
+            "#!/bin/sh\nst={}\ncase \"$1\" in\n  --version) echo 'codex-cli 0.164.0' ;;\n  update) i=0; while [ ! -e \"$st/release\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done ;;\nesac\n",
+            u.fake.path().join("st").display()
+        ),
+    );
+}
+
+/// Waits until `name`'s step receipt is written.
+fn wait_for_step(u: &Up, name: &str) {
+    let t0 = std::time::Instant::now();
+    let resource = format!("updater:{name}");
+    while !u.fx.receipt_docs().iter().any(|r| {
+        r["command"] == "upgrade-step" && r["operations"][0]["resource"] == resource.as_str()
+    }) {
+        assert!(t0.elapsed().as_secs() < 60, "no step receipt for {name}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// A receipt that cannot be written halts the step; the warning of a row recorded before it
+/// still ends the output.
+#[test]
+fn a_halted_upgrade_step_keeps_the_warnings_of_the_rows_before_it() {
+    let u = Up::new(r#"["claude", "codex"]"#);
+    gated_codex(&u);
+    fs::write(u.st("fail-claude"), "").unwrap();
+    let child = u
+        .command(&[])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_step(&u, "claude");
+    let receipts = u.fx.h(".local/state/dotfiles-manager/state/receipts");
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::write(u.st("release"), "").unwrap();
+    let o = child.wait_with_output().unwrap();
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o700)).unwrap();
+    let s = stdout(&o);
+    assert_ne!(code(&o), 0, "{s}");
+    assert!(s.contains("  upgrade: failed ("), "{s}");
+    assert!(
+        s.contains("\nwarning: upgrade claude failed: claude update exited 1"),
+        "{s}"
+    );
+}
+
 #[test]
 fn an_upgrade_step_error_keeps_the_scope_summary() {
     let u = Up::new(r#"["claude"]"#);
