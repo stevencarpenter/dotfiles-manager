@@ -112,7 +112,7 @@ Environment variables of the gate:
 
 - The gate runs `cargo test --locked --features dfm-cli/test-isolation`. The CLI and differential test targets need that feature; a plain `cargo test` skips them.
 - The install tests need crates.io, so they are `#[ignore]`d and `network-tests` runs them with `-- --ignored`. `DFM_SKIP_NETWORK_TESTS=1` skips it and prints `SKIPPED: network install test`. `DFM_NETWORK_THREADS` sets how many run at once (default 4).
-- `DFM_TEST_ARCHIVE` and `DFM_TEST_PARTITION` are for hosted CI. The `rust-archive` step builds the test set once into a [cargo-nextest](https://nexte.st) archive and runs the doc tests. With `DFM_TEST_ARCHIVE` set, `rust-tests` and `network-tests` run the part `DFM_TEST_PARTITION` of that archive instead of `cargo test`: `solo` runs only the release-graph gate test, and a nextest partition such as `count:2/4` runs its share of every other test. Each test then runs in its own process. Local runs do not need nextest.
+- `DFM_TEST_ARCHIVE` and `DFM_TEST_PARTITION` are for hosted CI. The `rust-archive` step builds the test set once into a [cargo-nextest](https://nexte.st) archive and runs the doc tests. With `DFM_TEST_ARCHIVE` set, `rust-tests` and `network-tests` run the part `DFM_TEST_PARTITION` of that archive instead of `cargo test`: `solo` runs only the release-graph gate test, and a nextest partition such as `hash:2/9` (the test jobs) or `count:2/5` (the install-test jobs) runs its share of every other test. Each test then runs in its own process. Local runs do not need nextest.
 - The `scripts` step fails when `shellcheck` is missing. `DFM_SKIP_SHELLCHECK=1` skips it and prints `SKIPPED: shellcheck`.
 
 ### Fixture checker
