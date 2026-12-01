@@ -126,7 +126,6 @@ Environment variables of the gate:
 ## Documentation
 
 - [Design contract](DESIGN.md): requirements, manifest semantics, lifecycle and migration boundaries.
-- [Repo map](docs/repo-map-v7.html): a generated HTML page of the crates, the command flows and the recovery flows. It is a snapshot from 2026-10-25 that predates the sync upgrades, adopt and purge, so it shows them as not built. Open the file in a browser.
 - [Delivery roadmap](docs/roadmap.json) and [review record](docs/roadmap-review.md): M5 and M3 task contracts and evidence gates. Kaneo DFM is the authoritative backlog.
 - [Checklist completion contract](docs/checklist-state.md): live Kaneo acceptance checkboxes are the sole completion state.
 - [Inventory classification](INVENTORY.md) and [generated-dotfiles audit](docs/generated-dotfiles-audit.md): the existing dotfiles sorted into invariants, defaults, modules and unmanaged state.
