@@ -1389,7 +1389,7 @@ fn installed_versions(stdout: &[u8]) -> Option<Vec<String>> {
 
 /// Whether an installed version satisfies the declared one: equal, or longer by whole
 /// components (`20.20.2` satisfies `20` and `20.20`; `2.1.0` does not satisfy `20`).
-fn version_matches(have: &str, want: &str) -> bool {
+pub(crate) fn version_matches(have: &str, want: &str) -> bool {
     want.is_empty()
         || have
             .strip_prefix(want)
@@ -1750,9 +1750,127 @@ fn uninstall_args(adapter: &str, selector: &str, version: &str) -> Result<Argv, 
     })
 }
 
+/// The most formula kegs and casks [`brew_kegs`] reads.
+const MAX_KEGS: usize = 10_000;
+
+/// One installed formula keg or cask, from its install receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrewKeg {
+    /// The rack name: a formula's short name, or the cask token.
+    pub name: String,
+    /// `installed_on_request`, when the receipt holds it as a bool.
+    pub on_request: Option<bool>,
+    /// The short names of the formulae it needs at run time (`runtime_dependencies`).
+    pub requires: Vec<String>,
+}
+
+/// Every formula keg in the Cellar and every cask in the Caskroom, from their install receipts,
+/// which `brew uninstall` reads for its own dependents check. No formula loads. A receipt that
+/// cannot be read, or that names no `runtime_dependencies`, refuses with `E_PROBE_FAILED`,
+/// because a dependent could hide behind it; so do more than [`MAX_KEGS`] kegs.
+pub fn brew_kegs(runner: &Runner) -> Result<Vec<BrewKeg>, Refusal> {
+    let failed = |why: String| Refusal::new(Code::ProbeFailed, why);
+    let (cellar, caskroom) = brew_roots(runner).map_err(failed)?;
+    let mut kegs = Vec::new();
+    for (root, cask) in [(&cellar, false), (&caskroom, true)] {
+        let shown =
+            |e: std::io::Error| failed(format!("cannot read {}: {}", root.display(), e.kind()));
+        let entries = match std::fs::read_dir(root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(shown(e)),
+        };
+        let mut racks = Vec::new();
+        for e in entries {
+            let e = e.map_err(shown)?;
+            if let (true, Some(n)) = (
+                e.file_type().map_err(shown)?.is_dir(),
+                e.file_name().to_str(),
+            ) && !n.starts_with('.')
+            {
+                racks.push(n.to_string());
+            }
+        }
+        racks.sort();
+        for rack in racks {
+            let versions = rack_versions(root, &rack).map_err(failed)?;
+            let receipts: Vec<PathBuf> = match (cask, versions.is_empty()) {
+                (_, true) => vec![],
+                (true, false) => vec![root.join(&rack).join(".metadata/INSTALL_RECEIPT.json")],
+                (false, false) => versions
+                    .iter()
+                    .map(|v| root.join(&rack).join(v).join("INSTALL_RECEIPT.json"))
+                    .collect(),
+            };
+            for r in receipts {
+                if kegs.len() >= MAX_KEGS {
+                    return Err(failed(format!(
+                        "Homebrew holds more than {MAX_KEGS} kegs and casks; their dependents are not read"
+                    )));
+                }
+                let keg = keg_receipt(&rack, &r, cask).map_err(|why| {
+                    failed(format!(
+                        "{why}; a formula that needs a package could hide behind it. Nothing was changed. Fix: run brew reinstall {}{rack}, then run the command again",
+                        if cask { "--cask " } else { "" }
+                    ))
+                })?;
+                kegs.push(keg);
+            }
+        }
+    }
+    Ok(kegs)
+}
+
+/// A formula receipt lists `runtime_dependencies` as an array; a cask receipt holds an object
+/// whose `formula` array, when present, lists them.
+fn keg_receipt(rack: &str, path: &Path, cask: bool) -> Result<BrewKeg, String> {
+    const LIMIT: u64 = 1 << 20;
+    let shown = path.display().to_string();
+    let bytes = crate::read_fs::read_regular_bounded(
+        path,
+        LIMIT,
+        |e| Refusal::new(Code::IoFailed, format!("cannot read {shown}: {}", e.kind())),
+        || Refusal::new(Code::IoFailed, format!("{shown} is not a regular file")),
+    )
+    .map_err(|r| r.detail)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMIT {
+        return Err(format!("{shown} exceeds 1 MiB"));
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| format!("{shown} is not JSON"))?;
+    let deps = v.get("runtime_dependencies");
+    let list = match (cask, deps) {
+        (false, Some(serde_json::Value::Array(a))) => Some(a.as_slice()),
+        (true, Some(serde_json::Value::Object(o))) => match o.get("formula") {
+            None => Some(&[][..]),
+            Some(serde_json::Value::Array(a)) => Some(a.as_slice()),
+            Some(_) => None,
+        },
+        _ => None,
+    };
+    let requires = list
+        .and_then(|l| {
+            l.iter()
+                .map(|d| {
+                    let full = d.get("full_name")?.as_str()?;
+                    Some(full.rsplit('/').next().unwrap_or(full).to_string())
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| format!("{shown} names no runtime_dependencies"))?;
+    Ok(BrewKeg {
+        name: rack.into(),
+        on_request: v
+            .get("installed_on_request")
+            .and_then(serde_json::Value::as_bool),
+        requires,
+    })
+}
+
 /// Uninstalls Homebrew formulae by name in one call (`purge`'s dependencies). Brew checks the
 /// remaining installed formulae against the whole set and refuses the call when one of them
-/// still needs a name: that refusal alone is `E_CONFLICT`. Any other failure is
+/// still needs a name (`Refusing to uninstall`, for one name or several): that refusal alone is
+/// `E_CONFLICT`. Any other failure is
 /// `E_IO_FAILED`. A name that starts with `-` is refused before brew runs.
 pub fn uninstall_formulae(runner: &Runner, names: &[String]) -> Result<(), Refusal> {
     if let Some(n) = names.iter().find(|n| n.starts_with('-') || n.is_empty()) {
@@ -1766,7 +1884,7 @@ pub fn uninstall_formulae(runner: &Runner, names: &[String]) -> Result<(), Refus
     let what = format!("brew uninstall {}", names.join(" "));
     let out = runner.run(&request("brew", &args, &brew_env(), INSTALL_TIMEOUT))?;
     if matches!(out.end, End::Exited(c) if c != 0)
-        && String::from_utf8_lossy(&out.stderr).contains("because it is required by")
+        && String::from_utf8_lossy(&out.stderr).contains("Refusing to uninstall")
     {
         return Err(Refusal::new(
             Code::Conflict,

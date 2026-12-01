@@ -3,7 +3,7 @@
 //! when every candidate of a run is retained. `decide` gathers the facts and applies them.
 
 use super::{PathItem, Seen, Step, inexact};
-use crate::adapters::package::{self, HOMEBREW, MISE};
+use crate::adapters::package::{self, BrewKeg, HOMEBREW, MISE};
 use crate::trial_cmd::window;
 use dfm_model::display::visible;
 use dfm_model::state::{Receipt, Status, TrialPackage, TrialRecord, TrialScript, TrialVersions};
@@ -36,6 +36,47 @@ pub(super) fn used_by(others: &[TrialRecord], adapter: &str, name: &str) -> Opti
             })
         })
         .map(|o| o.trial_id.clone())
+}
+
+/// A package that a module of the bound profile declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Declared {
+    pub(super) id: String,
+    pub(super) module: String,
+    pub(super) adapter: String,
+    pub(super) name: String,
+}
+
+/// The declaration of `name` with `adapter`, if a module has one: `sync` would install the
+/// package again, so purge keeps it. Two mise names of one tool are the same package only when
+/// their versions can overlap: a declared `node@20` leaves a `node@22` trial to purge.
+pub(super) fn declared_by<'a>(
+    declared: &'a [Declared],
+    adapter: &str,
+    name: &str,
+) -> Option<&'a Declared> {
+    declared.iter().find(|d| {
+        d.adapter == adapter
+            && match adapter {
+                MISE => {
+                    let ((a, av), (b, bv)) = (
+                        package::tool_and_version(&d.name),
+                        package::tool_and_version(name),
+                    );
+                    let exact = |v: &str| v.as_bytes().first().is_some_and(u8::is_ascii_digit);
+                    a == b
+                        && (!exact(av)
+                            || !exact(bv)
+                            || package::version_matches(av, bv)
+                            || package::version_matches(bv, av))
+                }
+                _ => same_package(adapter, &d.name, name),
+            }
+    })
+}
+
+fn declared_why(d: &Declared) -> String {
+    format!("module {} declares it ({})", d.module, d.id)
 }
 
 /// The verified versions of the trial's install, when a successful `trial` receipt of the same
@@ -103,6 +144,7 @@ pub(super) fn package_rule(
     t: &TrialRecord,
     p: &TrialPackage,
     others: &[TrialRecord],
+    declared: &[Declared],
     verified: Option<&TrialVersions>,
 ) -> Result<PackageRule, Refusal> {
     Ok(if t.baseline.tool_preexisting || p.install.is_none() {
@@ -112,6 +154,8 @@ pub(super) fn package_rule(
         ))
     } else if let Some(o) = used_by(others, &p.adapter, &p.name) {
         PackageRule::Keep(format!("trial {o} also uses it"))
+    } else if let Some(d) = declared_by(declared, &p.adapter, &p.name) {
+        PackageRule::Keep(declared_why(d))
     } else if let Some(v) = verified {
         if !same_package(&p.adapter, &v.selector, &p.name) {
             return Err(Refusal::new(
@@ -134,12 +178,15 @@ pub(super) fn dependency_rule<K>(
     package: &Step<K>,
     dep: &str,
     others: &[TrialRecord],
+    declared: &[Declared],
     verified: Option<&TrialVersions>,
 ) -> PackageRule {
     if !matches!(package, Step::Do | Step::Absent) {
         PackageRule::Keep("the trial package is retained".into())
     } else if let Some(o) = used_by(others, HOMEBREW, dep) {
         PackageRule::Keep(format!("trial {o} also uses it"))
+    } else if let Some(d) = declared_by(declared, HOMEBREW, dep) {
+        PackageRule::Keep(declared_why(d))
     } else if let Some(v) = verified.and_then(|v| v.dependencies.get(dep)) {
         PackageRule::Probe(FreshInstall {
             selector: format!("homebrew/core/{dep}"),
@@ -174,6 +221,83 @@ pub(super) fn probe_step(
         Step::Do
     } else {
         Step::Keep(PackageKeep::InexactVersion)
+    }
+}
+
+/// One installed Homebrew formula that purge would uninstall, before the receipts are read.
+pub(super) struct Formula<'a> {
+    /// The rack name.
+    pub(super) name: &'a str,
+    /// Its step is `Do`; otherwise it stays installed whatever the receipts say.
+    pub(super) removable: bool,
+    /// A dependency the trial's install added, not the trial package.
+    pub(super) dependency: bool,
+}
+
+/// Why each formula stays, from the install receipts in `kegs`, as `brew uninstall` would
+/// decide: an installed keg or cask that this run does not remove requires it, or (for a
+/// dependency) its receipt does not say `installed_on_request: false`, so the user asked for it
+/// or brew cannot tell. `removed` names what the run also removes outside `formulae`. A kept
+/// formula stays installed and can require another, so the rules repeat until nothing changes.
+pub(super) fn brew_keep(
+    formulae: &[Formula<'_>],
+    removed: &[&str],
+    kegs: &[BrewKeg],
+) -> Vec<Option<String>> {
+    let mut keep: Vec<Option<String>> = vec![None; formulae.len()];
+    loop {
+        let removing: Vec<&str> = removed
+            .iter()
+            .copied()
+            .chain(
+                formulae
+                    .iter()
+                    .zip(&keep)
+                    .filter(|(f, k)| f.removable && k.is_none())
+                    .map(|(f, _)| f.name),
+            )
+            .collect();
+        let mut changed = false;
+        for (f, k) in formulae.iter().zip(keep.iter_mut()) {
+            if k.is_some() {
+                continue;
+            }
+            let mut users: Vec<&str> = kegs
+                .iter()
+                .filter(|g| {
+                    g.name != f.name
+                        && !removing.contains(&g.name.as_str())
+                        && g.requires.iter().any(|r| r == f.name)
+                })
+                .map(|g| g.name.as_str())
+                .collect();
+            users.dedup();
+            *k = if !users.is_empty() {
+                Some(format!(
+                    "the installed {} require{} it",
+                    users.join(", "),
+                    if users.len() == 1 { "s" } else { "" }
+                ))
+            } else if f.removable && f.dependency {
+                match kegs
+                    .iter()
+                    .find(|g| g.name == f.name)
+                    .and_then(|g| g.on_request)
+                {
+                    Some(false) => None,
+                    Some(true) => Some("installed on request".into()),
+                    None => Some(
+                        "its install receipt does not say it was installed as a dependency".into(),
+                    ),
+                }
+            } else {
+                None
+            };
+            changed |= k.is_some();
+        }
+        if !changed {
+            return keep;
+        }
     }
 }
 
@@ -332,7 +456,7 @@ mod tests {
     }
 
     fn rule(t: &TrialRecord, others: &[TrialRecord], v: Option<&TrialVersions>) -> PackageRule {
-        package_rule(t, t.package.as_ref().unwrap(), others, v).unwrap()
+        package_rule(t, t.package.as_ref().unwrap(), others, &[], v).unwrap()
     }
 
     fn keep(why: &str) -> PackageRule {
@@ -385,7 +509,7 @@ mod tests {
     fn verified_versions_of_another_package_are_refused() {
         let t = record("a", HOMEBREW, "atuin", &[]);
         let v = versions("homebrew/core/duckdb", &[]);
-        let e = package_rule(&t, t.package.as_ref().unwrap(), &[], Some(&v)).unwrap_err();
+        let e = package_rule(&t, t.package.as_ref().unwrap(), &[], &[], Some(&v)).unwrap_err();
         assert_eq!(e.code, Code::StateInvalid);
     }
 
@@ -394,12 +518,12 @@ mod tests {
         let v = versions("homebrew/core/atuin", &[("libsodium", "1.0.20")]);
         let kept: Step<PackageKeep> = Step::Keep(PackageKeep::SeveralVersions);
         assert_eq!(
-            dependency_rule(&kept, "libsodium", &[], Some(&v)),
+            dependency_rule(&kept, "libsodium", &[], &[], Some(&v)),
             keep("the trial package is retained")
         );
         for step in [Step::Do, Step::Absent] {
             assert_eq!(
-                dependency_rule::<PackageKeep>(&step, "libsodium", &[], Some(&v)),
+                dependency_rule::<PackageKeep>(&step, "libsodium", &[], &[], Some(&v)),
                 PackageRule::Probe(FreshInstall {
                     selector: "homebrew/core/libsodium".into(),
                     version: "1.0.20".into(),
@@ -407,12 +531,12 @@ mod tests {
             );
         }
         assert_eq!(
-            dependency_rule::<PackageKeep>(&Step::Do, "zstd", &[], Some(&v)),
+            dependency_rule::<PackageKeep>(&Step::Do, "zstd", &[], &[], Some(&v)),
             keep("no verified dependency version")
         );
         let other = record("b", HOMEBREW, "x", &["libsodium"]);
         assert_eq!(
-            dependency_rule::<PackageKeep>(&Step::Do, "libsodium", &[other], Some(&v)),
+            dependency_rule::<PackageKeep>(&Step::Do, "libsodium", &[other], &[], Some(&v)),
             keep("trial b also uses it")
         );
     }
@@ -600,6 +724,135 @@ mod tests {
         assert_eq!(
             other_seen(std::slice::from_ref(&other)),
             [("b".to_string(), "/h/old".to_string(), false)]
+        );
+    }
+
+    fn keg(name: &str, on_request: Option<bool>, requires: &[&str]) -> BrewKeg {
+        BrewKeg {
+            name: name.into(),
+            on_request,
+            requires: requires.iter().map(|r| r.to_string()).collect(),
+        }
+    }
+
+    fn dep(name: &str) -> Formula<'_> {
+        Formula {
+            name,
+            removable: true,
+            dependency: true,
+        }
+    }
+
+    #[test]
+    fn a_formula_stays_while_an_installed_keg_the_run_keeps_requires_it() {
+        let kegs = [
+            keg("atuin", Some(true), &["libsodium", "zstd"]),
+            keg("libsodium", Some(false), &[]),
+            keg("zstd", Some(true), &["lz4"]),
+            keg("lz4", Some(false), &[]),
+            keg("other", Some(true), &["pcre"]),
+            keg("pcre", None, &[]),
+        ];
+        let keep = brew_keep(
+            &[dep("libsodium"), dep("zstd"), dep("lz4"), dep("pcre")],
+            &["atuin"],
+            &kegs,
+        );
+        assert_eq!(
+            keep,
+            [
+                // Removed with atuin, which the run also removes.
+                None,
+                // The user installed zstd by name, so lz4 stays for it.
+                Some("installed on request".to_string()),
+                Some("the installed zstd requires it".to_string()),
+                Some("the installed other requires it".to_string()),
+            ]
+        );
+        // Without atuin in the run, atuin keeps libsodium.
+        let keep = brew_keep(&[dep("libsodium")], &[], &kegs);
+        assert_eq!(keep, [Some("the installed atuin requires it".to_string())]);
+    }
+
+    #[test]
+    fn only_a_dependency_receipt_that_says_on_request_false_lets_it_go() {
+        for (on_request, why) in [
+            (Some(false), None),
+            (Some(true), Some("installed on request")),
+            (
+                None,
+                Some("its install receipt does not say it was installed as a dependency"),
+            ),
+        ] {
+            let kegs = [keg("libsodium", on_request, &[])];
+            assert_eq!(
+                brew_keep(&[dep("libsodium")], &[], &kegs),
+                [why.map(str::to_string)]
+            );
+        }
+        // The trial package was installed on request; its receipt decides nothing.
+        let package = Formula {
+            name: "atuin",
+            removable: true,
+            dependency: false,
+        };
+        assert_eq!(
+            brew_keep(&[package], &[], &[keg("atuin", Some(true), &[])]),
+            [None]
+        );
+        // A rack with several versions stays anyway; a dependent says why instead of a block.
+        let several = Formula {
+            name: "atuin",
+            removable: false,
+            dependency: false,
+        };
+        let kegs = [
+            keg("atuin", Some(true), &[]),
+            keg("a", None, &["atuin"]),
+            keg("b", None, &["atuin"]),
+        ];
+        assert_eq!(
+            brew_keep(&[several], &[], &kegs),
+            [Some("the installed a, b require it".to_string())]
+        );
+    }
+
+    fn decl(adapter: &str, name: &str) -> Declared {
+        Declared {
+            id: format!("extra.{name}"),
+            module: "extra".into(),
+            adapter: adapter.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn a_declaration_keeps_the_same_package_by_any_spelling_and_an_overlapping_version() {
+        let brew = [decl(HOMEBREW, "atuin")];
+        assert!(declared_by(&brew, HOMEBREW, "homebrew/core/atuin").is_some());
+        assert!(declared_by(&brew, MISE, "atuin").is_none());
+        assert!(declared_by(&brew, HOMEBREW, "duckdb").is_none());
+        for (declared, trial, overlaps) in [
+            ("node", "node@22", true),
+            ("node@22", "node", true),
+            ("node@22", "node@22.1", true),
+            ("node@22.1", "node@22", true),
+            ("node@lts", "node@22", true),
+            ("node@20", "node@22", false),
+            ("node@2", "node@22", false),
+        ] {
+            let d = [decl(MISE, declared)];
+            assert_eq!(
+                declared_by(&d, MISE, trial).is_some(),
+                overlaps,
+                "{declared} {trial}"
+            );
+        }
+        let t = record("a", HOMEBREW, "atuin", &[]);
+        let v = versions("homebrew/core/atuin", &[]);
+        assert_eq!(
+            package_rule(&t, t.package.as_ref().unwrap(), &[], &brew, Some(&v)).unwrap(),
+            keep("module extra declares it (extra.atuin)")
         );
     }
 }

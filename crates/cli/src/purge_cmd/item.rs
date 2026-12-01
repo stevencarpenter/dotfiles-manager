@@ -52,6 +52,24 @@ impl PackageItem {
         })
     }
 
+    /// Keeps the package for `why`; the listing stays in the preview and the digest.
+    pub(super) fn retain(&mut self, why: String) {
+        self.step = Step::Keep(PackageKeep::Retained(why));
+    }
+
+    /// The rack name of an installed Homebrew formula that purge would uninstall now, or that
+    /// several versions keep: the receipts decide whether it stays.
+    pub(super) fn formula(&self) -> Option<&str> {
+        let e = self.evidence.as_ref()?;
+        let installed = matches!(
+            self.step,
+            Step::Do | Step::Keep(PackageKeep::SeveralVersions)
+        );
+        e.selector
+            .strip_prefix("homebrew/core/")
+            .filter(|_| installed)
+    }
+
     pub(super) fn name(&self) -> &str {
         &self.name
     }

@@ -1218,6 +1218,7 @@ fn trial_record(store: &Store, name: &str) -> Result<TrialRecord, Refusal> {
 
 /// What a decision reads besides the store.
 struct Facts<'a> {
+    ctx: &'a Ctx,
     trial: &'a str,
     binding: &'a Binding,
     binary: &'a Binary,
@@ -1279,23 +1280,67 @@ fn decide(f: &Facts<'_>, store: &Store) -> Result<(TrialRecord, Decision), Refus
     let package = match &t.package {
         None => None,
         Some(p) => {
+            // A failed load refuses the purge: a declaration it hides would reinstall the package.
+            let declared = declared(f.ctx)?;
             let verified = rules::confirmed(&t, p, &receipts)?;
-            let item = match rules::package_rule(&t, p, &others, verified)? {
+            let mut item = match rules::package_rule(&t, p, &others, &declared, verified)? {
                 PackageRule::Keep(why) => PackageItem::keep(&p.name, why),
                 PackageRule::Probe(fresh) => {
                     PackageItem::probe(runner, &p.adapter, &p.name, fresh)?
                 }
             };
+            let mut kegs = None;
+            if let Some(name) = item.formula().map(str::to_string) {
+                let formula = rules::Formula {
+                    name: &name,
+                    removable: *item.step() == Step::Do,
+                    dependency: false,
+                };
+                let kegs = kegs.insert(package::brew_kegs(runner)?);
+                if let [Some(why)] = &rules::brew_keep(&[formula], &[], kegs)[..] {
+                    item.retain(why.clone());
+                }
+            }
             for d in p.install.iter().flat_map(|i| &i.dependencies) {
                 stop()?;
                 deps.push(
-                    match rules::dependency_rule(item.step(), d, &others, verified) {
+                    match rules::dependency_rule(item.step(), d, &others, &declared, verified) {
                         PackageRule::Keep(why) => PackageItem::keep(d, why),
                         PackageRule::Probe(fresh) => {
                             PackageItem::probe(runner, HOMEBREW, d, fresh)?
                         }
                     },
                 );
+            }
+            let names: Vec<(usize, String)> = deps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| Some((i, d.formula()?.to_string())))
+                .collect();
+            if !names.is_empty() {
+                let kegs = match kegs {
+                    Some(k) => k,
+                    None => package::brew_kegs(runner)?,
+                };
+                let formulae: Vec<rules::Formula<'_>> = names
+                    .iter()
+                    .map(|(i, n)| rules::Formula {
+                        name: n,
+                        removable: *deps[*i].step() == Step::Do,
+                        dependency: true,
+                    })
+                    .collect();
+                let removed: Vec<&str> = item
+                    .formula()
+                    .filter(|_| *item.step() == Step::Do)
+                    .into_iter()
+                    .collect();
+                let keep = rules::brew_keep(&formulae, &removed, &kegs);
+                for ((i, _), why) in names.iter().zip(keep) {
+                    if let Some(why) = why {
+                        deps[*i].retain(why);
+                    }
+                }
             }
             Some((p.adapter.clone(), item))
         }
@@ -1424,6 +1469,25 @@ fn decide(f: &Facts<'_>, store: &Store) -> Result<(TrialRecord, Decision), Refus
     Ok((t, d))
 }
 
+/// The packages the modules of the bound profile declare.
+fn declared(ctx: &Ctx) -> Result<Vec<rules::Declared>, Refusal> {
+    let loaded = crate::load_resolved_any_machine(ctx, None)?;
+    Ok(loaded
+        .resolved
+        .resources
+        .values()
+        .filter(|r| r.kind == "package")
+        .filter_map(|r| {
+            Some(rules::Declared {
+                id: r.id.clone(),
+                module: r.module.clone(),
+                adapter: r.adapter.clone(),
+                name: r.value.get("name")?.as_str()?.to_string(),
+            })
+        })
+        .collect())
+}
+
 /// What other active trials record: their baseline paths, what their windows created, and what
 /// their links point at, as recorded and as they point now. Purging this trial must not leave
 /// another trial's link dangling.
@@ -1482,6 +1546,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     let fail = state_cmd::fail_from_env()?;
 
     let facts = Facts {
+        ctx,
         trial: &args.trial,
         binding: &binding,
         binary: &binary,

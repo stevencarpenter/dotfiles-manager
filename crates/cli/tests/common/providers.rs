@@ -17,7 +17,10 @@ use std::path::Path;
 /// `fail` marker. `brew uninstall --formula|--cask [--force] <name>...` logs
 /// `uninstall autoremove=<HOMEBREW_NO_AUTOREMOVE>` and removes the racks (a formula rack with
 /// more than one version loses only its last one without `--force`), or refuses the whole call
-/// (exit 1) when a `needed-<name>` file names a formula outside the call.
+/// (exit 1, with brew's `it is` or `they are required by` wording) when a `needed-<name>` file
+/// names a formula outside the call. An install writes brew's receipt fields: the package
+/// `installed_on_request: true` with its dependencies in `runtime_dependencies`, each dependency
+/// `installed_on_request: false`.
 /// `brew formulae` prints `official-brew` (default: atuin and duckdb) and `brew
 /// casks` prints `official-cask`. Every command takes a name pinned to its namespace
 /// (`homebrew/core/<name>`, or `--cask <name>`) and answers with the short name, as brew does.
@@ -60,15 +63,17 @@ case "$1" in
     [ -e "$here/../fail" ] && { echo "Error: PLANTED-STDERR" >&2; exit 1; }
     [ -e "$here/../noop" ] && exit 0
     root=Cellar; n=$2; [ "$n" = --cask ] && { root=Caskroom; n=$3; }; n=${n##*/}
-    receipt() { printf '{"source":{"tap":"%s"}}' "$2" > "$1/INSTALL_RECEIPT.json"; }
+    receipt() { printf '{"source":{"tap":"%s"},"installed_on_request":%s,"runtime_dependencies":%s}' "$2" "$3" "$4" > "$1/INSTALL_RECEIPT.json"; }
+    needs=""; sep=""
     for d in $(cat "$here/../deps-$n" 2>/dev/null); do
-      mkdir -p "$here/../Cellar/$d/1.0.0"; receipt "$here/../Cellar/$d/1.0.0" homebrew/core
+      mkdir -p "$here/../Cellar/$d/1.0.0"; receipt "$here/../Cellar/$d/1.0.0" homebrew/core false '[]'
+      needs="$needs$sep{\"full_name\":\"$d\"}"; sep=","
     done
     if [ $root = Caskroom ]; then
       mkdir -p "$here/../Caskroom/$n/1.0.0" "$here/../Caskroom/$n/.metadata"
-      receipt "$here/../Caskroom/$n/.metadata" homebrew/cask
+      receipt "$here/../Caskroom/$n/.metadata" homebrew/cask true "{\"formula\":[$needs]}"
     else
-      mkdir -p "$here/../Cellar/$n/1.0.0"; receipt "$here/../Cellar/$n/1.0.0" homebrew/core
+      mkdir -p "$here/../Cellar/$n/1.0.0"; receipt "$here/../Cellar/$n/1.0.0" homebrew/core true "[$needs]"
     fi
     echo "==> Installing $n"; exit 0 ;;
   uninstall)
@@ -76,11 +81,18 @@ case "$1" in
     root=Cellar; [ "$2" = --cask ] && root=Caskroom; shift 2
     force=; [ "$1" = --force ] && { force=1; shift; }
     for n in "$@"; do shift; set -- "$@" "${n##*/}"; done
+    refused=""; users=""
     for n in "$@"; do
       for u in $(cat "$here/../needed-$n" 2>/dev/null); do
-        case " $* " in *" $u "*) ;; *) echo "Error: Refusing to uninstall $n because it is required by $u" >&2; exit 1 ;; esac
+        case " $* " in *" $u "*) ;; *) refused="$refused $n"; users="$u" ;; esac
       done
     done
+    if [ -n "$refused" ]; then
+      set -- $refused
+      if [ $# -gt 1 ]; then echo "Error: Refusing to uninstall$refused because they are required by $users, which are currently installed." >&2
+      else echo "Error: Refusing to uninstall $1 because it is required by $users, which is currently installed." >&2; fi
+      exit 1
+    fi
     for n in "$@"; do
       d="$here/../$root/$n"
       if [ -z "$force" ] && [ "$root" = Cellar ] && [ "$(ls "$d" 2>/dev/null | wc -l)" -gt 1 ]; then
