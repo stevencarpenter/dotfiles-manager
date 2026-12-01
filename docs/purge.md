@@ -36,7 +36,7 @@ The preview and digest identify the exact trial version and all matching install
 
 When the package is kept because its installed versions do not say what to uninstall, ending the trial would leave an install that no later purge could remove. Purge then changes nothing: the record and the paths stay, and it exits 3 with `E_CONFLICT` and the exact uninstall command, for example `run brew uninstall --formula --force homebrew/core/tuicr, then run dfm purge trial-tuicr again`. The printed Homebrew command adds `--force`, so it removes every version in the rack. Purge's own uninstall runs without `--force`, on a rack with one version only. For a mise version that is not exact, no command can be built, and the fix says `uninstall <tool> with mise/v1 by hand`. When no version that the trial's selector matches is installed, the next purge ends the trial. To keep the tool, adopt the trial instead.
 
-Purge asks only the provider's own listing (Homebrew's Cellar and Caskroom, `mise ls --installed`), not the install-planning checks of `packages`. A listing that cannot answer refuses the whole purge with `E_PROBE_FAILED` before any change.
+Purge asks only the provider's own listing (Homebrew's Cellar and Caskroom, `mise ls --installed`), not the install-planning checks of `packages`. A listing that cannot answer refuses the whole purge with `E_PROBE_FAILED` before any change. So does another trial record that cannot be read (`E_STATE_INVALID`): it could name the same package or path. Removing the record then would lose the only evidence of what the trial installed.
 
 ## Declared packages
 
@@ -49,7 +49,7 @@ Before it uninstalls a formula, purge reads the install receipt of every keg in 
 - **Dependents.** A formula stays when an installed keg or cask that this run does not remove lists it in `runtime_dependencies`: `the installed <names> require(s) it`. A trial package that this run uninstalls, formula or cask, does not keep its own dependencies. A kept formula stays installed and can require another, so the rule repeats until nothing changes. A trial package with a dependent is kept and the trial ends, even when its rack holds several versions (that would otherwise block the purge, and brew would refuse the printed `--force` fix).
 - **Requested dependencies.** A dependency goes only when its receipt says `installed_on_request: false`, the mark `brew install` writes for a dependency it adds and `brew autoremove` reads. `true` means the user installed it by name after the trial (`installed on request`). A missing field keeps it too.
 - **Refusal.** A receipt that cannot be read, or that has no `runtime_dependencies`, refuses the whole purge with `E_PROBE_FAILED` and the fix `brew reinstall <name>`: a dependent could hide behind it. So do more than 10,000 kegs and casks.
-- **Fallback.** Brew also checks dependents that the receipts do not show, such as a build dependency or a renamed formula. Its `Refusing to uninstall` answer for a dependency keeps that dependency at run time (`kept:`). So does another trial record that cannot be read (`E_STATE_INVALID`): it could name the same package or path. Removing the record then would lose the only evidence of what the trial installed.
+- **Fallback.** Brew also checks dependents that the receipts do not show, such as a build dependency or a renamed formula. Its `Refusing to uninstall` answer for a dependency keeps that dependency at run time (`kept:`).
 
 ## Script trials
 
