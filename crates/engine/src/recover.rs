@@ -8,7 +8,7 @@ use crate::apply::components;
 use crate::fsys::{Dir, Peek, PeekTo, Sys};
 use crate::store::{Probe, Store, now_ns};
 use dfm_model::fold;
-use dfm_model::plan::{MAX_HASHED_BYTES, link_fingerprint};
+use dfm_model::plan::{Action, LedgerFirst, MAX_HASHED_BYTES, link_fingerprint};
 use dfm_model::state::{
     Class, JournalEntry, LedgerResource, OwnedOutput, Phase, RecoveryOutput, Unresolved, rfc3339,
     unfinished, unresolved,
@@ -179,10 +179,7 @@ pub(crate) fn settle_all(
     // Ownership is settled before an update, replacement, takeover or removal is closed, so a
     // failed ledger write leaves the intent open for the next recovery.
     for i in unfinished(&store.read_journal_lenient()?) {
-        if !matches!(
-            i.op.as_str(),
-            "update-file" | "replace-link" | "adopt-file" | "remove"
-        ) {
+        if ledger_first(i) == LedgerFirst::Nothing {
             continue;
         }
         let (probe, live) = inspect(store, w, i);
@@ -307,6 +304,10 @@ fn sweep_stages(store: &Store, (sys, home, home_path): Where<'_>) -> Result<Vec<
     Ok(left)
 }
 
+fn ledger_first(e: &JournalEntry) -> LedgerFirst {
+    Action::from_step(&e.op).map_or(LedgerFirst::Nothing, Action::ledger_first)
+}
+
 fn marked(e: &JournalEntry) -> bool {
     e.reason
         .as_deref()
@@ -369,6 +370,7 @@ pub(crate) fn close_done(
     own: Own<'_>,
 ) -> Result<(), Refusal> {
     let e = u.unknown;
+    let action = Action::from_step(&e.op);
     let first = u
         .intent
         .and_then(|i| i.recovery.as_ref())
@@ -377,7 +379,7 @@ pub(crate) fn close_done(
     // can be settled again once the ledger is repaired.
     let auto_known = match (&own, first) {
         (Own::Auto(known), Some(out))
-            if e.class == Class::Normal && e.op != "remove" && marked(e) =>
+            if e.class == Class::Normal && action != Some(Action::Remove) && marked(e) =>
         {
             known(&e.resource, &out.path)?
         }
@@ -393,10 +395,10 @@ pub(crate) fn close_done(
     // so a crash leaves no terminal entry and the next run repairs it.
     if let Some(owned) = &finished
         && e.class == Class::Normal
-        && match e.op.as_str() {
-            "adopt-file" => true,
-            "update-file" | "replace-link" => holds_other_fingerprint(store, &e.resource, owned)?,
-            _ => false,
+        && match ledger_first(e) {
+            LedgerFirst::Record => true,
+            LedgerFirst::Replace => holds_other_fingerprint(store, &e.resource, owned)?,
+            LedgerFirst::Forget | LedgerFirst::Nothing => false,
         }
     {
         record_output(
@@ -407,7 +409,7 @@ pub(crate) fn close_done(
         )?;
     }
     if e.class == Class::Normal
-        && e.op == "remove"
+        && ledger_first(e) == LedgerFirst::Forget
         && let Some(out) = first
     {
         forget_output(store, &e.resource, &e.op_id, &out.path)?;
@@ -427,7 +429,7 @@ pub(crate) fn close_done(
             }
         }
     }
-    let creates = matches!(e.op.as_str(), "create-link" | "create-file");
+    let creates = matches!(action, Some(Action::CreateLink | Action::CreateFile));
     let Some(owned) = finished else {
         return Ok(());
     };

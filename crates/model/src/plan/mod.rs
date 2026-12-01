@@ -206,7 +206,74 @@ pub enum Action {
     None,
 }
 
+/// What recovery writes to the ledger before it journals a step `done`. Written first, a crash
+/// between the two leaves the intent open, and the next recovery writes it again. Recovery
+/// settles these steps before it reconciles the other open intents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerFirst {
+    /// Nothing. Ownership of a created output, if any, is recorded after `done`.
+    Nothing,
+    /// The output the step made: an approved takeover owns it.
+    Record,
+    /// The new fingerprint, when the ledger still holds another one for the path.
+    Replace,
+    /// The path the step removed is dropped.
+    Forget,
+}
+
 impl Action {
+    pub const ALL: [Action; 14] = [
+        Action::CreateDir,
+        Action::CreateLink,
+        Action::ReplaceLink,
+        Action::CreateFile,
+        Action::UpdateFile,
+        Action::Remove,
+        Action::Adopt,
+        Action::AdoptFile,
+        Action::Retire,
+        Action::Install,
+        Action::Upgrade,
+        Action::Start,
+        Action::Restart,
+        Action::None,
+    ];
+
+    /// The operation name the journal records for this action.
+    pub fn step(self) -> &'static str {
+        match self {
+            Action::CreateDir => crate::state::JournalEntry::CREATE_DIR,
+            Action::CreateLink => "create-link",
+            Action::ReplaceLink => "replace-link",
+            Action::CreateFile => "create-file",
+            Action::UpdateFile => "update-file",
+            Action::Remove => "remove",
+            Action::Adopt => "adopt",
+            Action::AdoptFile => "adopt-file",
+            Action::Retire => "retire",
+            Action::Install => "install",
+            Action::Upgrade => "upgrade",
+            Action::Start => "start",
+            Action::Restart => "restart",
+            Action::None => "none",
+        }
+    }
+
+    /// The action a journal operation name records. `None` for a step that no plan operation
+    /// writes, such as a trial step or a journal repair.
+    pub fn from_step(step: &str) -> Option<Action> {
+        Action::ALL.into_iter().find(|a| a.step() == step)
+    }
+
+    pub fn ledger_first(self) -> LedgerFirst {
+        match self {
+            Action::AdoptFile => LedgerFirst::Record,
+            Action::UpdateFile | Action::ReplaceLink => LedgerFirst::Replace,
+            Action::Remove => LedgerFirst::Forget,
+            _ => LedgerFirst::Nothing,
+        }
+    }
+
     /// Whether the operation carries a link target that apply checks against its source root and
     /// fingerprints: it creates, replaces or adopts a link.
     pub fn carries_link(self) -> bool {
@@ -603,6 +670,57 @@ pub fn source_identity(root: &str, set: &crate::resolve::SourceSet) -> Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An exhaustive match: a new variant does not compile until it is listed here, and then
+    /// `Action::ALL` must list it too.
+    fn index(a: Action) -> usize {
+        match a {
+            Action::CreateDir => 0,
+            Action::CreateLink => 1,
+            Action::ReplaceLink => 2,
+            Action::CreateFile => 3,
+            Action::UpdateFile => 4,
+            Action::Remove => 5,
+            Action::Adopt => 6,
+            Action::AdoptFile => 7,
+            Action::Retire => 8,
+            Action::Install => 9,
+            Action::Upgrade => 10,
+            Action::Start => 11,
+            Action::Restart => 12,
+            Action::None => 13,
+        }
+    }
+
+    #[test]
+    fn every_action_has_one_journal_step_that_parses_back() {
+        let idx: Vec<usize> = Action::ALL.iter().map(|a| index(*a)).collect();
+        assert_eq!(idx, (0..Action::ALL.len()).collect::<Vec<_>>());
+        for a in Action::ALL {
+            assert_eq!(Action::from_step(a.step()), Some(a));
+        }
+        for other in ["trial-adopt", "trial-script", "repair", "grant-origin", ""] {
+            assert_eq!(Action::from_step(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn recovery_writes_the_ledger_before_done_for_the_same_steps_as_before() {
+        // The step names that `settle_all` and `close_done` matched as strings.
+        let first = [
+            ("adopt-file", LedgerFirst::Record),
+            ("update-file", LedgerFirst::Replace),
+            ("replace-link", LedgerFirst::Replace),
+            ("remove", LedgerFirst::Forget),
+        ];
+        for a in Action::ALL {
+            let want = first
+                .iter()
+                .find(|(s, _)| *s == a.step())
+                .map_or(LedgerFirst::Nothing, |(_, f)| *f);
+            assert_eq!(a.ledger_first(), want, "{}", a.step());
+        }
+    }
 
     fn empty() -> Plan {
         Plan {

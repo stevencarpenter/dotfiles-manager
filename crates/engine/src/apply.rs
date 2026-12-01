@@ -653,25 +653,6 @@ fn failed(r: Refusal) -> Ended {
     Ended::Failed(r, None)
 }
 
-fn step_name(op: &Operation) -> &'static str {
-    match op.action {
-        Action::CreateDir => JournalEntry::CREATE_DIR,
-        Action::CreateLink => "create-link",
-        Action::ReplaceLink => "replace-link",
-        Action::CreateFile => "create-file",
-        Action::UpdateFile => "update-file",
-        Action::Remove => "remove",
-        Action::Adopt => "adopt",
-        Action::AdoptFile => "adopt-file",
-        Action::Retire => "retire",
-        Action::Install => "install",
-        Action::Upgrade => "upgrade",
-        Action::Start => "start",
-        Action::Restart => "restart",
-        Action::None => "none",
-    }
-}
-
 /// The live file of a merge, as read under the lock.
 struct MergeRead {
     live: Option<Vec<u8>>,
@@ -748,7 +729,7 @@ impl Exec<'_, '_> {
         self.run.store.append_journal(&JournalEntry {
             schema: SCHEMA,
             op_id: id.into(),
-            op: step_name(op).into(),
+            op: op.action.step().into(),
             phase,
             at,
             resource: op.resource.clone(),
@@ -1957,7 +1938,7 @@ impl Exec<'_, '_> {
                                 "postcondition failed for {}: the launcher reports {} after the {}",
                                 op.id,
                                 s.state(),
-                                step_name(op)
+                                op.action.step()
                             ),
                         )),
                     }
@@ -1986,7 +1967,7 @@ impl Exec<'_, '_> {
                 format!(
                     "{}: the launcher accepted the {} and did not report completion in time ({detail}); the next run probes again",
                     op.id,
-                    step_name(op)
+                    op.action.step()
                 ),
             );
             let why = dfm_model::display::bounded_visible(&r.detail, 1024);
