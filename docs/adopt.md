@@ -4,7 +4,8 @@ The `adopt` command (DFM-33): promote a trial into a module of the dotfiles repo
 
 | Part | Location |
 | --- | --- |
-| `adopt` command: arguments, candidates, checks, digest, repo writes, takeover, receipt | `crates/cli/src/adopt_cmd.rs` |
+| `adopt` command: arguments, reads, repo writes, takeover, receipt | `crates/cli/src/adopt_cmd.rs` |
+| The decision: candidates, ownership and resume checks, Brewfile line, digest, token and preview, all pure | `crates/cli/src/adopt_cmd/decision.rs` |
 | Secret scan (`gitleaks dir` over a private copy) and the checkout checks (`git status`, same checkout, not ignored) | `crates/cli/src/adopt_cmd.rs` (`scan`, `dirty`, `inside_git_tree`, `check_ignore`) |
 | Resource id, link block, `script/v1` block, append, Brewfile line | `crates/model/src/adopt.rs` |
 | Module manifest lookup | `crates/model/src/resolve/scope.rs` (`module_manifest`) |
