@@ -2349,17 +2349,10 @@ fn upgrade(
                 guard.since.insert(i);
                 let (tx, seam, env) = (tx.clone(), dfm_engine::signal::seam(), &env);
                 s.spawn(move || {
-                    let clock = Instant::now();
-                    let started_at = updater::now();
-                    // Every step that can panic stays inside: the coordinator holds a sender, so
-                    // a worker that ended without its row would leave recv waiting forever.
-                    let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(&tx, i, u, || {
                         seam.adopt();
                         updater::run(u, env)
-                    }))
-                    .unwrap_or_else(|_| updater::Row::panicked(u, started_at));
-                    // The receiver lives until every worker of the scope ended.
-                    let _ = tx.send(Msg::Row(i, row, clock.elapsed()));
+                    });
                 });
             }
             if schedule.left() == 0 {
@@ -2522,6 +2515,18 @@ enum Msg {
     Row(usize, updater::Row, Duration),
     /// brew is about to upgrade, touching these formulae of `updater::brew_formulae`.
     Brew(BTreeSet<String>),
+}
+
+/// Runs one updater on a worker thread and sends its row. The coordinator waits for one row
+/// per started updater, so every way out of here sends exactly one: `run` returns a row, and a
+/// panic in it becomes a failed one.
+fn work(tx: &mpsc::Sender<Msg>, i: usize, u: Updater, run: impl FnOnce() -> updater::Row) {
+    let clock = Instant::now();
+    let started_at = updater::now();
+    let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|_| updater::Row::panicked(u, started_at));
+    // The receiver lives until every worker of the scope ended.
+    let _ = tx.send(Msg::Row(i, row, clock.elapsed()));
 }
 
 /// The tracked-file guard of concurrent updaters (docs/upgrade.md, "Tracked files"). A change
@@ -2700,6 +2705,45 @@ mod tests {
         ];
         let _ = fs::remove_dir_all(&home);
         assert_eq!(results, [true; 6]);
+    }
+
+    #[test]
+    fn a_worker_sends_one_row_also_when_its_updater_panics() {
+        let rows = |run: Box<dyn FnOnce() -> updater::Row>| {
+            let (tx, rx) = mpsc::channel();
+            work(&tx, 3, Updater::Npm, run);
+            drop(tx);
+            rx.iter()
+                .map(|m| match m {
+                    Msg::Row(i, row, _) => (i, row.updater, row.status, row.notes),
+                    Msg::Brew(_) => panic!("a worker sends no brew plan"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let ran = updater::Row {
+            updater: Updater::Npm,
+            status: state::Status::Current,
+            before: None,
+            after: None,
+            notes: vec!["ran".into()],
+            started_at: String::new(),
+            finished_at: String::new(),
+        };
+        assert_eq!(
+            rows(Box::new(move || ran)),
+            [(
+                3,
+                Updater::Npm,
+                state::Status::Current,
+                vec!["ran".to_string()]
+            )]
+        );
+        let panicked = rows(Box::new(|| panic!("the updater broke")));
+        assert_eq!(panicked.len(), 1);
+        assert_eq!(
+            (panicked[0].0, panicked[0].1, panicked[0].2),
+            (3, Updater::Npm, state::Status::Failed)
+        );
     }
 
     #[test]
