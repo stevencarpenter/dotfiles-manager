@@ -107,7 +107,9 @@ impl DoctorCode {
             DoctorCode::StateAbsent => "No binding and no state exist yet.",
             DoctorCode::LockNote => "The lock file holds a note from an earlier holder.",
             DoctorCode::DependsUnknown => "A check cannot run because an earlier check failed.",
-            DoctorCode::ProbingNotBuilt => "This build does not probe resources of this kind.",
+            DoctorCode::ProbingNotBuilt => {
+                "The provider probes were refused, so this package or service was not probed."
+            }
             DoctorCode::StagedCopy => {
                 "A name beside an owned output has the shape of a staged copy of an older build. Nothing removes it."
             }

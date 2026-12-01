@@ -1334,6 +1334,11 @@ fn profile_rows(
                     || std::fs::metadata(&real).is_ok_and(|m| may_alias_sensitive(&m, targets))
             })
     };
+    // Test seam: `DFM_FAILPOINT=doctor-probes:stop` delivers a stop request before the probes,
+    // the only way they refuse in a command that installs no signal handler.
+    if let Ok(fail) = crate::state_cmd::fail_from_env() {
+        let _ = fail.hit("doctor-probes");
+    }
     let packages = crate::adapters::package::package_facts(
         res,
         &runner,
@@ -1389,10 +1394,10 @@ fn profile_rows(
                 Level::Unknown,
                 &r.id,
                 &format!(
-                    "{} resource of module {}: installed state needs a probe",
-                    r.kind, r.module
+                    "{} resource of module {}: not probed, because the {} probes were refused",
+                    r.kind, r.module, r.kind
                 ),
-                "None in this build: probing is not built.",
+                &format!("See the `{} probes` row.", r.kind),
             )
             .optional()
         });
