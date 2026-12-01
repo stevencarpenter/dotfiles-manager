@@ -4,7 +4,7 @@
 //! picks the source and the commit. The script is the committed blob, read from a bare clone with
 //! `transfer.fsckObjects`, so a replaced object in the checkout is refused or never served.
 
-use crate::sync_cmd::Git;
+use crate::git::Git;
 use crate::{Ctx, cli, header, usage};
 use dfm_engine::{Dir, Lock};
 use dfm_model::display::visible;

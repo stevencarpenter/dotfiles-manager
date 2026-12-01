@@ -13,9 +13,9 @@
 
 use crate::adapters::package::{self, HOMEBREW, MISE};
 use crate::apply_cmd::{is_digest, label, stale};
+use crate::git::Git;
 use crate::plan_cmd::{Probed, binary_identity, plan_with_outputs};
 use crate::read_fs::read_regular_bounded;
-use crate::sync_cmd::Git;
 use crate::{Ctx, Loaded, cli, load_resolved, paint, require_binding, state_cmd, usage};
 use dfm_engine::{
     Approval as Allowance, Dir, End, ProcRequest, Run, Runner, Store, now_ns, signal,

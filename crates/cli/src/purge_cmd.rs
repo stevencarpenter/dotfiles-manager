@@ -1595,7 +1595,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             // The trees the trial's sandbox protected that `check_claim` does not cover.
             let (root, _) = crate::canonical_root(&binding, None)?;
             let protected = protected_trees(
-                crate::sync_cmd::guarded_checkouts(&root)?,
+                crate::git::guarded_checkouts(&root)?,
                 std::env::current_exe().ok(),
             );
             let skip: Vec<&str> = paths.iter().map(|p| p.path.as_str()).collect();

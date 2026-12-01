@@ -1981,7 +1981,7 @@ fn git_with(
     a: &[&str],
     extra: Option<(String, String)>,
 ) -> Result<String, (String, bool)> {
-    let mut all = args(&crate::sync_cmd::GIT_SETTINGS);
+    let mut all = args(&crate::git::GIT_SETTINGS);
     all.extend(args(&["-C", &dir.display().to_string()]));
     all.extend(args(a));
     let ceiling: Vec<(String, String)> = dir
@@ -1996,7 +1996,7 @@ fn git_with(
         .into_iter()
         .chain([(
             "GIT_ALLOW_PROTOCOL".to_string(),
-            crate::sync_cmd::REMOTE_PROTOCOLS.to_string(),
+            crate::git::REMOTE_PROTOCOLS.to_string(),
         )])
         .chain(extra)
         .collect();
@@ -2025,7 +2025,7 @@ fn fast_forward(
         copy,
         &["config", "--list", "--local", "--show-origin", "-z"],
     )?;
-    if let Some(key) = crate::sync_cmd::refused_config_key(&listing) {
+    if let Some(key) = crate::git::refused_config_key(&listing) {
         return Ok(Err((
             format!(
                 "{noun} {} configures {key}, which git would read during the fetch or the pull; remove it from the copy's own configuration; not pulled",

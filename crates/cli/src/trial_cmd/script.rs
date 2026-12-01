@@ -6,8 +6,8 @@ use super::{
 };
 use crate::adapters::script::ADAPTER;
 use crate::apply_cmd::stale;
+use crate::git::{Git, guarded_checkouts, tracked_status};
 use crate::read_fs::read_regular_bounded;
-use crate::sync_cmd::{Git, guarded_checkouts, tracked_status};
 use crate::{Ctx, read_existing_binding, state_cmd, usage};
 use dfm_engine::fsys::is_apfs;
 use dfm_engine::proc::{End, Request, Shown};
@@ -567,7 +567,7 @@ pub(crate) fn protected(
 ) -> Result<Protected, Refusal> {
     let exe = std::env::current_exe()
         .map_err(|e| Refusal::new(Code::IoFailed, format!("dfm's own path: {e}")))?;
-    let checkouts = crate::sync_cmd::guarded_checkouts(root)?;
+    let checkouts = crate::git::guarded_checkouts(root)?;
     Ok(protected_set(layout, checkouts, ledger, &exe, temp))
 }
 

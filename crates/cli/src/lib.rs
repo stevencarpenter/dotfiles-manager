@@ -9,6 +9,7 @@ mod apply_cmd;
 mod cli;
 mod controls_fs;
 mod doctor_cmd;
+mod git;
 mod paint;
 mod plan_cmd;
 mod purge_cmd;

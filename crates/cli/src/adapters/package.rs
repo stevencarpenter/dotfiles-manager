@@ -773,7 +773,7 @@ pub(crate) fn ungranted_state(r: &ResolvedResource, identity: String) -> Package
 }
 
 /// Whether the bound checkout declared the source of `r` (its [`SOURCE_ADAPTERS`] pointer).
-/// `nested` holds the nested source paths of the lock (`sync_cmd::nested_paths`); `None`, an
+/// `nested` holds the nested source paths of the lock (`git::nested_paths`); `None`, an
 /// unreadable lock, is never the owner's.
 pub(crate) fn owner_source(nested: Option<&[String]>, r: &ResolvedResource) -> bool {
     match (source_pointer(&r.adapter), nested) {

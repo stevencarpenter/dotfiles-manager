@@ -158,7 +158,7 @@ The profile is SBPL text with one rule per line. A later rule wins over an earli
 1. `(version 1)` and `(allow default)`.
 2. Deny `file-write*` on the subpath `/`.
 3. Allow `file-write*` on the subpaths of HOME, the canonical `TMPDIR`, `/private/tmp` and `/dev`.
-4. Deny `file-write*` on each denied tree as a subpath: the guarded checkouts of the bound root (`guarded_checkouts`, `crates/cli/src/sync_cmd.rs`), the state root, the configuration directory, the data directory, the cache directory, and the real directory of dfm's executable (the parent of the resolved path).
+4. Deny `file-write*` on each denied tree as a subpath: the guarded checkouts of the bound root (`guarded_checkouts`, `crates/cli/src/git.rs`), the state root, the configuration directory, the data directory, the cache directory, and the real directory of dfm's executable (the parent of the resolved path).
 5. Deny `file-write*` on each denied path as a literal, in both forms. The denied paths are every ledger target, the lock file and dfm's own executable path. The no-follow form names the link itself, so the script cannot rename, remove or replace it. The resolved form stops a write through the link. Each link strictly below HOME on the way to a denied tree or path is also a literal, and so is each ancestor of a denied tree or path that is strictly below HOME. A rename or `chmod` of `~/.config` is denied. A new entry inside `~/.config` is allowed.
 6. Deny `process-exec` of `/usr/bin/sudo`, `/usr/bin/su` and `/usr/bin/osascript`.
 
