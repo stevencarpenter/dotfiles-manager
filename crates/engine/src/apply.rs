@@ -592,7 +592,8 @@ pub fn check_journal_capacity(
 
 struct OpenPath {
     id: String,
-    done_refused: Option<&'static str>,
+    /// `None`: the entry became unknown in this run, so settling never worked it out.
+    resolvable: Option<recover::Resolvable>,
 }
 
 struct Exec<'a, 'r> {
@@ -890,7 +891,7 @@ impl Exec<'_, '_> {
                 format!(
                     "{rel}: operation {} left it in an unknown state. Nothing was changed. {}",
                     open.id,
-                    recover::fix_text(&open.id, open.done_refused)
+                    recover::fix_text(&open.id, open.resolvable)
                 ),
             ));
         }
@@ -923,11 +924,11 @@ impl Exec<'_, '_> {
     /// is `unknown`, its path is blocked for the rest of the run, and it is not a plain failure.
     fn after_intent(&mut self, e: Refusal, id: &str, abs: &str) -> Ended {
         if e.code == Code::IoUnconfirmed {
-            // No later operation of this run reads `done_refused`: an unknown outcome stops
+            // No later operation of this run reads `resolvable`: an unknown outcome stops
             // every further change, and the next run takes it from the settled journal.
             let open = OpenPath {
                 id: id.into(),
-                done_refused: None,
+                resolvable: None,
             };
             self.unknown_paths.insert(abs.into(), open);
             Ended::Unknown(e, Some(id.into()))
@@ -2402,7 +2403,7 @@ fn settle(ex: &mut Exec<'_, '_>) -> Result<(), Refusal> {
             for p in o.paths {
                 let open = OpenPath {
                     id: o.id.clone(),
-                    done_refused: o.done_refused,
+                    resolvable: Some(o.resolvable),
                 };
                 ex.unknown_paths.insert(p, open);
             }

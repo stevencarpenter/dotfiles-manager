@@ -7,6 +7,7 @@
 //! rows still appear.
 
 use crate::{Ctx, Loaded, clip, header, load_resolved, no_root, plan_cmd, read_existing_binding};
+use dfm_engine::recover::Resolvable;
 use dfm_engine::{
     Dir, Fail, Layout, Loaded as StateLoaded, Store, Sys, fsys::Listing, merge, observe,
     verify_identity,
@@ -833,9 +834,13 @@ fn journal_rows(store: &Store, rows: &mut Vec<Row>) -> Vec<String> {
                 fix
             } else {
                 let q = id.replace('\'', "'\\''");
-                let how = match dfm_engine::recover::done_refused(&u) {
-                    Some(why) => format!("`dfm state resolve '{q}' --as failed` ({why})"),
-                    None => format!("`dfm state resolve '{q}' --as done` or `--as failed`"),
+                let how = match dfm_engine::recover::resolvable(&u) {
+                    Resolvable::FailedOnly(why) => {
+                        format!("`dfm state resolve '{q}' --as failed` ({why})")
+                    }
+                    Resolvable::DoneOrFailed => {
+                        format!("`dfm state resolve '{q}' --as done` or `--as failed`")
+                    }
                 };
                 format!(
                     "Run `dfm state recover` or apply: they settle the entry when the path shows a clear result. Otherwise check the path, then run {how}. Doctor never settles."

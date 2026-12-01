@@ -3,6 +3,7 @@
 
 use super::cli::one;
 use super::{Ctx, bounded, header, usage};
+use dfm_engine::recover::Resolvable;
 use dfm_engine::{Dir, Fail, Finding, Store, Sys, recover, resolve, verify_identity};
 use dfm_model::state::Phase;
 use dfm_model::{Code, Refusal};
@@ -296,9 +297,9 @@ pub fn recover_cmd(ctx: &Ctx, out: &mut dyn Write) -> Result<(), Refusal> {
                     .collect::<Vec<_>>()
                     .join(", "),
                 bounded(&first.id),
-                match first.done_refused {
-                    Some(why) => format!("--as failed` ({why})"),
-                    None => "--as done|failed`".to_string(),
+                match first.resolvable {
+                    Resolvable::FailedOnly(why) => format!("--as failed` ({why})"),
+                    Resolvable::DoneOrFailed => "--as done|failed`".to_string(),
                 }
             ),
         )),

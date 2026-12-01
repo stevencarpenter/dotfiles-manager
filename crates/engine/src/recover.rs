@@ -125,8 +125,8 @@ pub struct Open {
     /// Whether the intent recorded at least one path. An intent with an empty list is treated
     /// like a missing intent: nothing can be probed or blocked by path.
     pub has_paths: bool,
-    /// Why it cannot be resolved as done, when it cannot ([`done_refused`]).
-    pub done_refused: Option<&'static str>,
+    /// How `state resolve` may settle it ([`resolvable`]).
+    pub resolvable: Resolvable,
 }
 
 /// What settling did.
@@ -247,7 +247,7 @@ pub(crate) fn settle_all(
                 resource: e.resource.clone(),
                 paths: u.paths().map(str::to_string).collect(),
                 has_paths: u.paths().next().is_some(),
-                done_refused: done_refused(&u),
+                resolvable: resolvable(&u),
             }),
         }
     }
@@ -542,40 +542,51 @@ pub(crate) fn quoted(id: &str) -> String {
     format!("'{}'", id.replace('\'', "'\\''"))
 }
 
-/// Why `state resolve --as done` cannot settle this open entry, when it cannot ([`resolve`]).
+/// How `state resolve` may settle an open entry ([`resolve`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolvable {
+    /// `--as done`, when the path holds the expected result, or `--as failed`.
+    DoneOrFailed,
+    /// Only `--as failed`, for the reason given.
+    FailedOnly(&'static str),
+}
+
 /// Done needs an intent with one recorded path and a result to compare there: the expected
 /// fingerprint, or the kind of entry for a removal or a new directory. A sensitive output
 /// records no fingerprint.
-pub fn done_refused(u: &Unresolved<'_>) -> Option<&'static str> {
+pub fn resolvable(u: &Unresolved<'_>) -> Resolvable {
+    use Resolvable::FailedOnly;
     let Some(intent) = u.intent else {
-        return Some("an entry with no intent record cannot be resolved as done");
+        return FailedOnly("an entry with no intent record cannot be resolved as done");
     };
     let outputs = intent
         .recovery
         .as_ref()
         .map_or(&[][..], |r| r.outputs.as_slice());
     match outputs {
-        [] => Some("an entry with no recorded path cannot be resolved as done"),
+        [] => FailedOnly("an entry with no recorded path cannot be resolved as done"),
         [out]
             if out.expected_sha256.is_none()
                 && !matches!(intent.op.as_str(), "remove" | JournalEntry::CREATE_DIR) =>
         {
-            Some(
+            FailedOnly(
                 "an entry that records no fingerprint, such as a sensitive output, cannot be resolved as done",
             )
         }
-        [_] => None,
-        _ => Some("an entry with more than one path cannot be resolved as done"),
+        [_] => Resolvable::DoneOrFailed,
+        _ => FailedOnly("an entry with more than one path cannot be resolved as done"),
     }
 }
 
-pub(crate) fn fix_text(id: &str, refused: Option<&str>) -> String {
+/// `None`: the entry became unknown in this run, and how it may be resolved was not worked out.
+pub(crate) fn fix_text(id: &str, resolvable: Option<Resolvable>) -> String {
     let q = quoted(id);
-    let how = match refused {
-        Some(why) => format!("`dfm state resolve {q} --as failed` ({why})"),
-        None => format!(
+    let how = match resolvable {
+        Some(Resolvable::FailedOnly(why)) => format!("`dfm state resolve {q} --as failed` ({why})"),
+        Some(Resolvable::DoneOrFailed) => format!(
             "`dfm state resolve {q} --as done` (the path holds the result the operation expected) or `--as failed`"
         ),
+        None => format!("`dfm state resolve {q}` with the `--as` value that doctor names"),
     };
     format!(
         "Fix: run `dfm state recover` (it settles what the machine shows clearly) or apply. If the entry stays open, check the path, then run {how}"
@@ -645,7 +656,17 @@ pub(crate) fn related(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::quoted;
+    use super::{Resolvable, fix_text, quoted};
+
+    #[test]
+    fn the_fix_offers_done_only_when_settling_found_it_allowed() {
+        let done = "--as done` (the path";
+        assert!(fix_text("j", Some(Resolvable::DoneOrFailed)).contains(done));
+        let refused = fix_text("j", Some(Resolvable::FailedOnly("why")));
+        assert!(refused.contains("--as failed` (why)") && !refused.contains("--as done"));
+        let unchecked = fix_text("j", None);
+        assert!(!unchecked.contains("--as done") && unchecked.contains("doctor names"));
+    }
 
     #[test]
     fn a_quoted_id_is_raw_so_the_command_escapes_it_once() {
