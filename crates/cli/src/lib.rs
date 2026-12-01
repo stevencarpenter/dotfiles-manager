@@ -14,6 +14,7 @@ mod paint;
 mod plan_cmd;
 mod purge_cmd;
 mod read_fs;
+mod sandbox;
 mod self_update_cmd;
 mod source_fs;
 mod state_cmd;

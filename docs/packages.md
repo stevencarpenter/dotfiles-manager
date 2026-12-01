@@ -6,7 +6,7 @@ The `homebrew/v1`, `mise/v1`, `uv-tool/v1`, `apt/v1`, `git-checkout/v1`, `duckdb
 | --- | --- |
 | `Scope::Packages`, `PackageState`, `Action::Install` and the package decision (`Planner::package`) | `crates/model/src/plan/` |
 | Probes, the other-owner check and installs | `crates/cli/src/adapters/package.rs` |
-| The `script/v1` declaration, probe and install | `crates/cli/src/adapters/script.rs`, with the fetch, environment, sandbox profile and confined run of `crates/cli/src/trial_cmd/script.rs` |
+| The `script/v1` declaration, probe and install | `crates/cli/src/adapters/script.rs`, with the download, environment, sandbox profile and confined run of `crates/cli/src/sandbox.rs` |
 | `Generator::installs`, `Generator::probe`, `Generator::install` | `crates/engine/src/generate.rs` |
 | Execution (`try_install`: re-probe, intent, install, re-probe, outcome) | `crates/engine/src/apply.rs` |
 | `packages` command (`apply` over the packages scope) | `crates/cli/src/apply_cmd.rs`, `crates/cli/src/lib.rs` |

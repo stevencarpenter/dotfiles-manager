@@ -9,7 +9,8 @@ The `trial` command (`try <tool>` in DESIGN.md section 7): try a tool without au
 | Record write (atomic, exclusive create, identity, claim and secret checks) and load | `crates/engine/src/store.rs` (`write_trial`, `load`) |
 | Provider probes and installs (`homebrew/v1`, `mise/v1`) | `crates/cli/src/adapters/package.rs` |
 | Tests with `brew` and `mise` look-alikes | `crates/cli/tests/trial.rs`, scripts in `crates/cli/tests/common/providers.rs` |
-| Script trial: fetch, cache, environment, sandbox profile, run, record | `crates/cli/src/trial_cmd/script.rs` |
+| Script trial: fetch, cache, preview, digest, run, record | `crates/cli/src/trial_cmd/script.rs` |
+| Script download, environment, sandbox profile and protected set, confined run (shared with `script/v1`) | `crates/cli/src/sandbox.rs` |
 | Script trial window: watch set, caps, diff, installed binary | `crates/cli/src/trial_cmd/window.rs` |
 | Script record types (`TrialScript`, `ScriptExit`, `WindowEntry`), schema 5 | `crates/model/src/state.rs` |
 | Script trial run under the real `sandbox-exec` | `crates/cli/tests/trial_script.rs` |

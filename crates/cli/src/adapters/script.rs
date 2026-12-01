@@ -5,11 +5,11 @@
 //! the script's identity `script:<url>` has a grant.
 
 use crate::git::{Git, guarded_checkouts, tracked_status};
-use crate::trial_cmd::FIXED_ENV;
-use crate::trial_cmd::script::{
+use crate::sandbox::{
     Confined, account_login_shell, download, ended, io_failed, profile, protected, ranked,
     sandbox_exec, script_env, tracked_changes, write_private,
 };
+use crate::trial_cmd::FIXED_ENV;
 use crate::{Ctx, state_cmd};
 use dfm_engine::{Layout, Runner, Store, Sys};
 use dfm_model::digest::sha256_hex;
