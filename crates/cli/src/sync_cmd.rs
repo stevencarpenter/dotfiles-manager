@@ -1519,7 +1519,11 @@ struct Printed {
     plan: bool,
     result: bool,
     warnings: Vec<String>,
-    incomplete_upgrade: bool,
+    /// `--strict-upgrade` and an updater reported a problem: `finish` ends the run `diagnosed`.
+    strict_upgrade_failed: bool,
+    /// The upgrade step printed its rows before the run failed (a halted step, or
+    /// `strict_upgrade_failed`), so the warnings still end the output.
+    warnings_after_refusal: bool,
 }
 
 pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
@@ -1547,7 +1551,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     for warning in printed
         .warnings
         .iter()
-        .filter(|_| r.is_ok() || stopped || printed.incomplete_upgrade)
+        .filter(|_| r.is_ok() || stopped || printed.warnings_after_refusal)
     {
         let _ = writeln!(
             out,
@@ -1577,7 +1581,7 @@ fn finish(
         writeln!(out, "  upgrade: {u}").map_err(w)?;
     }
     let result = result.and_then(|()| {
-        if printed.incomplete_upgrade {
+        if printed.strict_upgrade_failed {
             Err(Refusal::new(
                 Code::Diagnosed,
                 "one or more updaters did not complete",
@@ -2481,7 +2485,7 @@ fn upgrade(
     });
     printed.warnings.extend(warnings.into_iter().flatten());
     if let Some(e) = halted {
-        printed.incomplete_upgrade = true;
+        printed.warnings_after_refusal = true;
         return Err(e);
     }
     let operations: Vec<state::OperationRecord> = operations.into_iter().flatten().collect();
@@ -2496,7 +2500,10 @@ fn upgrade(
     receipt.operations = operations;
     receipt.finished_at = rfc3339(now_ns()?);
     receipt.result = state::RunResult::from_operations(&receipt.operations);
-    printed.incomplete_upgrade = args.strict_upgrade && receipt.result.exit_code != 0;
+    if args.strict_upgrade && receipt.result.exit_code != 0 {
+        printed.strict_upgrade_failed = true;
+        printed.warnings_after_refusal = true;
+    }
     let name = store.write_receipt(&receipt)?;
     writeln!(out, "receipt: {}", visible(&name)).map_err(w)?;
     let counts: Vec<String> = receipt
