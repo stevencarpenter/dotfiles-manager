@@ -1758,6 +1758,8 @@ const MAX_KEGS: usize = 10_000;
 pub struct BrewKeg {
     /// The rack name: a formula's short name, or the cask token.
     pub name: String,
+    /// A cask in the Caskroom, not a formula keg; a formula and a cask can share a name.
+    pub cask: bool,
     /// `installed_on_request`, when the receipt holds it as a bool.
     pub on_request: Option<bool>,
     /// The short names of the formulae it needs at run time (`runtime_dependencies`).
@@ -1860,6 +1862,7 @@ fn keg_receipt(rack: &str, path: &Path, cask: bool) -> Result<BrewKeg, String> {
         .ok_or_else(|| format!("{shown} names no runtime_dependencies"))?;
     Ok(BrewKeg {
         name: rack.into(),
+        cask,
         on_request: v
             .get("installed_on_request")
             .and_then(serde_json::Value::as_bool),

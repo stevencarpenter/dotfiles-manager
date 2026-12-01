@@ -1393,6 +1393,23 @@ fn purge_keeps_a_formula_with_the_same_name_as_the_trial_cask() {
 }
 
 #[test]
+fn purge_removes_the_dependency_of_a_cask_trial() {
+    let fx = Fx::new();
+    fx.marker("official-cask", "atuin\n");
+    fx.marker("deps-atuin", "libsodium\n");
+    let pkg = "homebrew/cask/atuin";
+    let o = fx.trial(&[pkg, "--provider", BREW, "--preview"]);
+    let o = fx.trial(&[pkg, "--provider", BREW, "--yes-plan", &digest_of(&o)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(fx.cellar("libsodium").exists());
+    // The cask's own receipt names libsodium; the cask goes in the same purge.
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(!fx.fake.path().join("Caskroom/atuin").exists());
+    assert!(!fx.cellar("libsodium").exists(), "{}", text(&o.stdout));
+}
+
+#[test]
 fn purge_requires_the_version_evidence_matched_by_the_original_receipt() {
     let fx = Fx::new();
     fx.mise_trial();

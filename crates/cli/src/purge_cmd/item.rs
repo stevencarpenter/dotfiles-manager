@@ -70,6 +70,14 @@ impl PackageItem {
             .filter(|_| installed)
     }
 
+    /// The rack this item uninstalls, as (name, cask), when its step is `Do`.
+    pub(super) fn rack(&self) -> Option<(&str, bool)> {
+        let e = self.evidence.as_ref().filter(|_| self.step == Step::Do)?;
+        [("homebrew/core/", false), ("homebrew/cask/", true)]
+            .into_iter()
+            .find_map(|(prefix, cask)| Some((e.selector.strip_prefix(prefix)?, cask)))
+    }
+
     pub(super) fn name(&self) -> &str {
         &self.name
     }

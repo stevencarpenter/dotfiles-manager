@@ -237,16 +237,17 @@ pub(super) struct Formula<'a> {
 /// Why each formula stays, from the install receipts in `kegs`, as `brew uninstall` would
 /// decide: an installed keg or cask that this run does not remove requires it, or (for a
 /// dependency) its receipt does not say `installed_on_request: false`, so the user asked for it
-/// or brew cannot tell. `removed` names what the run also removes outside `formulae`. A kept
+/// or brew cannot tell. `removed` names the racks (name, cask) the run also removes outside
+/// `formulae`, so a cask's own receipt does not keep what it needs. A kept
 /// formula stays installed and can require another, so the rules repeat until nothing changes.
 pub(super) fn brew_keep(
     formulae: &[Formula<'_>],
-    removed: &[&str],
+    removed: &[(&str, bool)],
     kegs: &[BrewKeg],
 ) -> Vec<Option<String>> {
     let mut keep: Vec<Option<String>> = vec![None; formulae.len()];
     loop {
-        let removing: Vec<&str> = removed
+        let removing: Vec<(&str, bool)> = removed
             .iter()
             .copied()
             .chain(
@@ -254,7 +255,7 @@ pub(super) fn brew_keep(
                     .iter()
                     .zip(&keep)
                     .filter(|(f, k)| f.removable && k.is_none())
-                    .map(|(f, _)| f.name),
+                    .map(|(f, _)| (f.name, false)),
             )
             .collect();
         let mut changed = false;
@@ -265,8 +266,8 @@ pub(super) fn brew_keep(
             let mut users: Vec<&str> = kegs
                 .iter()
                 .filter(|g| {
-                    g.name != f.name
-                        && !removing.contains(&g.name.as_str())
+                    (g.cask || g.name != f.name)
+                        && !removing.contains(&(g.name.as_str(), g.cask))
                         && g.requires.iter().any(|r| r == f.name)
                 })
                 .map(|g| g.name.as_str())
@@ -281,7 +282,7 @@ pub(super) fn brew_keep(
             } else if f.removable && f.dependency {
                 match kegs
                     .iter()
-                    .find(|g| g.name == f.name)
+                    .find(|g| !g.cask && g.name == f.name)
                     .and_then(|g| g.on_request)
                 {
                     Some(false) => None,
@@ -730,6 +731,7 @@ mod tests {
     fn keg(name: &str, on_request: Option<bool>, requires: &[&str]) -> BrewKeg {
         BrewKeg {
             name: name.into(),
+            cask: false,
             on_request,
             requires: requires.iter().map(|r| r.to_string()).collect(),
         }
@@ -755,7 +757,7 @@ mod tests {
         ];
         let keep = brew_keep(
             &[dep("libsodium"), dep("zstd"), dep("lz4"), dep("pcre")],
-            &["atuin"],
+            &[("atuin", false)],
             &kegs,
         );
         assert_eq!(
@@ -772,6 +774,23 @@ mod tests {
         // Without atuin in the run, atuin keeps libsodium.
         let keep = brew_keep(&[dep("libsodium")], &[], &kegs);
         assert_eq!(keep, [Some("the installed atuin requires it".to_string())]);
+    }
+
+    #[test]
+    fn a_removed_cask_keeps_nothing_and_a_formula_of_its_name_is_another_rack() {
+        let cask = BrewKeg {
+            cask: true,
+            ..keg("atuin", Some(true), &["libsodium"])
+        };
+        let kegs = [cask, keg("libsodium", Some(false), &[])];
+        assert_eq!(
+            brew_keep(&[dep("libsodium")], &[("atuin", true)], &kegs),
+            [None]
+        );
+        assert_eq!(
+            brew_keep(&[dep("libsodium")], &[("atuin", false)], &kegs),
+            [Some("the installed atuin requires it".to_string())]
+        );
     }
 
     #[test]

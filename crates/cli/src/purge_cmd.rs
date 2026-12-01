@@ -1330,11 +1330,7 @@ fn decide(f: &Facts<'_>, store: &Store) -> Result<(TrialRecord, Decision), Refus
                         dependency: true,
                     })
                     .collect();
-                let removed: Vec<&str> = item
-                    .formula()
-                    .filter(|_| *item.step() == Step::Do)
-                    .into_iter()
-                    .collect();
+                let removed: Vec<(&str, bool)> = item.rack().into_iter().collect();
                 let keep = rules::brew_keep(&formulae, &removed, &kegs);
                 for ((i, _), why) in names.iter().zip(keep) {
                     if let Some(why) = why {
