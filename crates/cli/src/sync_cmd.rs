@@ -2294,30 +2294,13 @@ fn upgrade(
     writeln!(out, "{}", paint::label(ctx.color, "upgrade:")).map_err(w)?;
     let binary = crate::plan_cmd::binary_identity()?;
     let stamp = state::Stamp::of(binding);
-    let mut receipt = state::Receipt {
-        schema: state::SCHEMA,
-        op_id: format!("upgrade-{started}"),
-        command: "upgrade".into(),
-        update: false,
-        started_at: rfc3339(started),
-        finished_at: rfc3339(started),
-        binary: state::BinaryId {
-            version: binary.version,
-            commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
-            sha256: binary.sha256,
-        },
-        profile: state::ProfileRef {
-            id: stamp.profile,
-            binding_digest: stamp.binding_digest,
-        },
-        machine_id: stamp.machine_id,
-        plan_digest: None,
-        approval: None,
-        sources: vec![],
-        approvals: vec![],
-        result: state::RunResult::from_operations(&[]),
-        operations: Vec::new(),
-    };
+    let mut receipt = state::Receipt::begin(
+        format!("upgrade-{started}"),
+        "upgrade",
+        started,
+        &binary,
+        &stamp,
+    );
     // The updaters run concurrently where `Schedule` lets them. Worker threads only run
     // updaters; this thread starts them, reads the tracked-file guard, writes the receipts and
     // prints the rows, in the order the updaters end.

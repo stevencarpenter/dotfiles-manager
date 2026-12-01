@@ -15,10 +15,10 @@ use dfm_model::display::{bounded_visible, visible};
 use dfm_model::plan::{Binary, PackageState, file_fingerprint};
 use dfm_model::resolve::{Table, Value};
 use dfm_model::state::{
-    Approval, Baseline, BaselinePath, BinaryId, Class, JournalEntry, MAX_BYTES, OperationRecord,
-    Phase, ProfileRef, Receipt, Recovery, RunResult, SCHEMA, SHELLS, Stamp, Status,
-    TRIAL_SCHEMA_DATA, TRIAL_SCHEMA_VERSIONS, TrialInstall, TrialPackage, TrialRecord,
-    TrialVersions, count_statuses, rfc3339, valid_id, valid_path,
+    Baseline, BaselinePath, Class, JournalEntry, MAX_BYTES, OperationRecord, Phase, Receipt,
+    Recovery, RunResult, SCHEMA, SHELLS, Stamp, Status, TRIAL_SCHEMA_DATA, TRIAL_SCHEMA_VERSIONS,
+    TrialInstall, TrialPackage, TrialRecord, TrialVersions, count_statuses, rfc3339, valid_id,
+    valid_path,
 };
 use dfm_model::{Code, Exit, Refusal};
 use serde_json::json;
@@ -911,36 +911,15 @@ pub(super) fn conclude(
         upgrade: None,
     }];
     let receipt = Receipt {
-        schema: SCHEMA,
-        op_id: op_id.into(),
-        command: "trial".into(),
-        update: false,
-        started_at: rfc3339(started),
         finished_at: rfc3339(finished),
-        binary: BinaryId {
-            version: binary.version,
-            commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
-            sha256: binary.sha256,
-        },
-        profile: ProfileRef {
-            id: stamp.profile,
-            binding_digest: stamp.binding_digest,
-        },
-        machine_id: stamp.machine_id,
-        plan_digest: Some(digest.clone()),
-        approval: Some(Approval {
-            kind: "yes_plan".into(),
-            plan_digest: digest,
-            at: rfc3339(started),
-        }),
-        sources: vec![],
-        approvals: vec![],
         result: RunResult {
             outcome: exit.name().into(),
             exit_code: exit.code(),
             counts: count_statuses(&ops),
         },
         operations: ops,
+        ..Receipt::begin(op_id.into(), "trial", started, &binary, &stamp)
+            .approved("yes_plan", &digest)
     };
     let receipt_name = store.write_receipt(&receipt);
     let error = error.map_or(String::new(), |e| format!(": {e}"));

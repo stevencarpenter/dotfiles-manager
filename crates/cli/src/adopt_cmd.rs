@@ -29,9 +29,9 @@ use dfm_model::plan::{
 };
 use dfm_model::resolve::{Entry, SourceSet, module_manifest, resolve};
 use dfm_model::state::{
-    Approval, BaselinePath, BinaryId, Class, DisruptiveApproval, Fingerprint, JournalEntry,
-    MAX_BYTES, OperationRecord, Phase, ProfileRef, Receipt, Recovery, RunResult, SCHEMA, Stamp,
-    Status, TrialAdopted, TrialRecord, count_statuses, rfc3339, unfinished, unresolved, valid_id,
+    BaselinePath, Class, DisruptiveApproval, Fingerprint, JournalEntry, MAX_BYTES, OperationRecord,
+    Phase, Receipt, Recovery, RunResult, SCHEMA, Stamp, Status, TrialAdopted, TrialRecord,
+    count_statuses, rfc3339, unfinished, unresolved, valid_id,
 };
 use dfm_model::{Code, Exit, Refusal, fold};
 use dfm_platform_macos::{O_NOFOLLOW, O_NONBLOCK};
@@ -1764,29 +1764,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
         upgrade: None,
     });
     let receipt = Receipt {
-        schema: SCHEMA,
-        op_id: op_id.clone(),
-        command: "adopt".into(),
-        update: false,
-        started_at: rfc3339(started),
         finished_at: rfc3339(finished),
-        binary: BinaryId {
-            version: binary.version,
-            commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
-            sha256: binary.sha256,
-        },
-        profile: ProfileRef {
-            id: stamp.profile,
-            binding_digest: stamp.binding_digest,
-        },
-        machine_id: stamp.machine_id,
-        plan_digest: Some(digest.clone()),
-        approval: Some(Approval {
-            kind: "yes_plan".into(),
-            plan_digest: digest,
-            at: rfc3339(started),
-        }),
-        sources: vec![],
         approvals,
         result: RunResult {
             outcome: exit.name().into(),
@@ -1794,6 +1772,8 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             counts: count_statuses(&ops),
         },
         operations: ops,
+        ..Receipt::begin(op_id.clone(), "adopt", started, &binary, &stamp)
+            .approved("yes_plan", &digest)
     };
     let receipt_name = store.write_receipt(&receipt);
     for o in &receipt.operations {

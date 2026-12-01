@@ -568,7 +568,7 @@ fn run_command(
 }
 
 fn write_version(out: &mut dyn Write) -> std::io::Result<()> {
-    let commit = option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown");
+    let commit = dfm_model::state::BUILD_COMMIT;
     let iso = if cfg!(feature = "test-isolation") {
         " test-isolation"
     } else {

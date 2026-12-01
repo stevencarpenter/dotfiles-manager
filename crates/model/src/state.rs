@@ -5,6 +5,7 @@
 
 use crate::binding::Binding;
 use crate::fold::fold;
+use crate::plan::Binary;
 use crate::{Code, Refusal};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
@@ -657,7 +658,61 @@ pub fn count_statuses(ops: &[OperationRecord]) -> BTreeMap<Status, u32> {
 /// Receipts carrying Git publication history or provider upgrade evidence use this schema.
 const RECEIPT_SCHEMA_EVIDENCE: i64 = 3;
 
+/// The commit the binary was built from: `DFM_BUILD_COMMIT` at compile time, set by bootstrap.
+pub const BUILD_COMMIT: &str = match option_env!("DFM_BUILD_COMMIT") {
+    Some(c) => c,
+    None => "unknown",
+};
+
 impl Receipt {
+    /// The receipt of a run that started at `started` (ns) and has no operations yet. It ends
+    /// when it starts and carries no approval; the caller sets the rest when the run ends.
+    pub fn begin(
+        op_id: String,
+        command: &str,
+        started: u64,
+        binary: &Binary,
+        stamp: &Stamp,
+    ) -> Receipt {
+        Receipt {
+            schema: SCHEMA,
+            op_id,
+            command: command.into(),
+            update: false,
+            started_at: rfc3339(started),
+            finished_at: rfc3339(started),
+            binary: BinaryId {
+                version: binary.version.clone(),
+                commit: BUILD_COMMIT.into(),
+                sha256: binary.sha256.clone(),
+            },
+            profile: ProfileRef {
+                id: stamp.profile.clone(),
+                binding_digest: stamp.binding_digest.clone(),
+            },
+            machine_id: stamp.machine_id.clone(),
+            plan_digest: None,
+            approval: None,
+            sources: vec![],
+            approvals: vec![],
+            operations: vec![],
+            result: RunResult::from_operations(&[]),
+        }
+    }
+
+    /// The run was approved as `kind` for the plan with `digest`, when it started.
+    pub fn approved(self, kind: &str, digest: &str) -> Receipt {
+        Receipt {
+            plan_digest: Some(digest.into()),
+            approval: Some(Approval {
+                kind: kind.into(),
+                plan_digest: digest.into(),
+                at: self.started_at.clone(),
+            }),
+            ..self
+        }
+    }
+
     pub fn required_schema(&self) -> i64 {
         let git_evidence = self
             .sources
@@ -1888,35 +1943,80 @@ mod tests {
     }
 
     pub(crate) fn receipt(ops: Vec<OperationRecord>) -> Receipt {
-        let s = stamp();
+        let binary = Binary {
+            version: "0.1.0".into(),
+            sha256: "0".repeat(64),
+        };
         Receipt {
-            schema: SCHEMA,
-            op_id: "run-1".into(),
-            command: "sync".into(),
-            update: false,
-            started_at: "2026-10-10T00:00:00.000000000Z".into(),
             finished_at: "2026-10-10T00:00:02.000000000Z".into(),
-            binary: BinaryId {
-                version: "0.1.0".into(),
-                commit: "unknown".into(),
-                sha256: "0".repeat(64),
-            },
-            profile: ProfileRef {
-                id: s.profile.clone(),
-                binding_digest: s.binding_digest.clone(),
-            },
-            machine_id: s.machine_id,
-            plan_digest: None,
-            approval: None,
-            sources: vec![],
-            approvals: vec![],
             result: RunResult {
                 outcome: "ok".into(),
                 exit_code: 0,
                 counts: count_statuses(&ops),
             },
             operations: ops,
+            ..Receipt::begin(
+                "run-1".into(),
+                "sync",
+                1_791_590_400 * NS,
+                &binary,
+                &stamp(),
+            )
         }
+    }
+
+    #[test]
+    fn begin_fills_the_header_and_approved_binds_the_digest_to_the_start() {
+        let s = stamp();
+        let binary = Binary {
+            version: "0.1.0".into(),
+            sha256: "a".repeat(64),
+        };
+        let started = 1_791_590_400 * NS;
+        let at = rfc3339(started);
+        let digest = "b".repeat(64);
+        let expected = Receipt {
+            schema: SCHEMA,
+            op_id: "run-1".into(),
+            command: "trial".into(),
+            update: false,
+            started_at: at.clone(),
+            finished_at: at.clone(),
+            binary: BinaryId {
+                version: "0.1.0".into(),
+                commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
+                sha256: "a".repeat(64),
+            },
+            profile: ProfileRef {
+                id: s.profile.clone(),
+                binding_digest: s.binding_digest.clone(),
+            },
+            machine_id: s.machine_id.clone(),
+            plan_digest: None,
+            approval: None,
+            sources: vec![],
+            approvals: vec![],
+            operations: vec![],
+            result: RunResult {
+                outcome: "ok".into(),
+                exit_code: 0,
+                counts: count_statuses(&[]),
+            },
+        };
+        let begun = Receipt::begin("run-1".into(), "trial", started, &binary, &s);
+        assert_eq!(begun, expected);
+        assert_eq!(
+            begun.approved("yes_plan", &digest),
+            Receipt {
+                plan_digest: Some(digest.clone()),
+                approval: Some(Approval {
+                    kind: "yes_plan".into(),
+                    plan_digest: digest.clone(),
+                    at,
+                }),
+                ..expected
+            }
+        );
     }
 
     #[test]

@@ -22,9 +22,9 @@ use dfm_model::display::{bounded_visible, visible};
 use dfm_model::fold::{eq as same_path, fold};
 use dfm_model::plan::{Binary, file_fingerprint};
 use dfm_model::state::{
-    Approval, BaselinePath, BinaryId, Class, InodeFence, JournalEntry, MAX_BYTES, OperationRecord,
-    Phase, ProfileRef, Receipt, Recovery, RecoveryOutput, RunResult, SCHEMA, Stamp, Status,
-    TrialRecord, TrialScript, WindowEntry, count_statuses, rfc3339,
+    BaselinePath, Class, InodeFence, JournalEntry, MAX_BYTES, OperationRecord, Phase, Receipt,
+    Recovery, RecoveryOutput, RunResult, SCHEMA, Stamp, Status, TrialRecord, TrialScript,
+    WindowEntry, count_statuses, rfc3339,
 };
 use dfm_model::{Code, Exit, Refusal};
 use item::PackageItem;
@@ -1782,38 +1782,19 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     let receipt_name = if ops.is_empty() && !ended {
         None
     } else {
-        Some(store.write_receipt(&Receipt {
-            schema: SCHEMA,
-            op_id: run_id.clone(),
-            command: "purge".into(),
-            update: false,
-            started_at: rfc3339(started),
-            finished_at: rfc3339(finished),
-            binary: BinaryId {
-                version: binary.version.clone(),
-                commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
-                sha256: binary.sha256.clone(),
-            },
-            profile: ProfileRef {
-                id: stamp.profile.clone(),
-                binding_digest: stamp.binding_digest.clone(),
-            },
-            machine_id: stamp.machine_id.clone(),
-            plan_digest: Some(digest.clone()),
-            approval: Some(Approval {
-                kind: "yes_plan".into(),
-                plan_digest: digest.clone(),
-                at: rfc3339(started),
+        Some(
+            store.write_receipt(&Receipt {
+                finished_at: rfc3339(finished),
+                result: RunResult {
+                    outcome: exit.name().into(),
+                    exit_code: exit.code(),
+                    counts: count_statuses(&ops),
+                },
+                operations: ops,
+                ..Receipt::begin(run_id.clone(), "purge", started, &binary, &stamp)
+                    .approved("yes_plan", &digest)
             }),
-            sources: vec![],
-            approvals: vec![],
-            result: RunResult {
-                outcome: exit.name().into(),
-                exit_code: exit.code(),
-                counts: count_statuses(&ops),
-            },
-            operations: ops,
-        }))
+        )
     };
     if ended {
         writeln!(out, "trial: state/trials/{trial_id}.json removed").map_err(w)?;
