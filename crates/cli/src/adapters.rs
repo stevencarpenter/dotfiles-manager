@@ -160,7 +160,7 @@ fn package(id: &str) -> AdapterSpec {
         Claims::None,
         Schema::Table(vec![
             field("name", Schema::Str, true),
-            field("update_policy", Schema::Str, true),
+            field("update_policy", Schema::Str, false),
             field("downgrade", Schema::Str, false),
         ]),
     )
@@ -417,7 +417,7 @@ pub fn registry() -> Vec<Adapter> {
                 Claims::None,
                 Schema::Table(vec![
                     field("name", Schema::Str, true),
-                    field("update_policy", Schema::Str, true),
+                    field("update_policy", Schema::Str, false),
                     field("downgrade", Schema::Str, false),
                     field("source", Schema::Str, false),
                 ]),

@@ -83,12 +83,17 @@ pub(crate) fn declared(value: &Value) -> Result<Declared, Refusal> {
             Some(b.to_string())
         }
     };
-    // Absent is `rolling`; a present value is checked as for every package adapter.
+    // Absent is `rolling`. A checkout is not a package manager, so it keeps its hold.
     let held = match value.get("update_policy") {
         None => None,
-        Some(_) => match super::package::policy(value)? {
-            "rolling" => None,
-            p => Some(p.to_string()),
+        Some(p) => match p.as_str() {
+            Some("rolling") => None,
+            Some(p @ ("hold" | "native-request")) => Some(p.to_string()),
+            _ => {
+                return Err(invalid(format!(
+                    "update_policy must be rolling, hold or native-request, not {p}"
+                )));
+            }
         },
     };
     Ok(Declared {

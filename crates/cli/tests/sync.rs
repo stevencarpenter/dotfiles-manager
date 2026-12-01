@@ -2093,7 +2093,7 @@ esac
     fs::write(&uv, body).unwrap();
     fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
     l.push_module(
-        "\n[[resources]]\nid='sample'\nkind='package'\nadapter='uv-tool/v1'\n[resources.value]\nname='sample-cli'\nsource='git+https://example.org/sample@2.0.0'\nupdate_policy='hold'\n",
+        "\n[[resources]]\nid='sample'\nkind='package'\nadapter='uv-tool/v1'\n[resources.value]\nname='sample-cli'\nsource='git+https://example.org/sample@2.0.0'\n",
         &[],
         "add the sample tool",
     );

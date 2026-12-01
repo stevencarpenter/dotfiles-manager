@@ -197,6 +197,8 @@ Only configuration work belongs in a normal config plan. The mutating high-level
 
 **Superseded in part (owner, 2026-10-20).** The default policy is rolling: each participant moves to the newest version its provider resolves, with no soak period and no channel requirement. A hold stays an explicit declaration with a reason. This replaces the "soak policy" in item 3, section 8 and section 9 (DFM-31.C03, [docs/roadmap-review.md](docs/roadmap-review.md)).
 
+**Superseded in part (owner, 2026-11-30).** A package has no declared hold: dfm rolls every package manager, and a package `update_policy` other than `rolling` is refused ([docs/packages.md](docs/packages.md)). A `git-checkout/v1` checkout keeps `hold` and `native-request`.
+
 This extends the existing unified `just update` intent to **all managed sources and modules**, not only a fixed list of package managers. Existing version policies remain deliberate; the CLI cannot report everything updated while omitting a provider or external module.
 
 ### Pull the latest configuration and apply it

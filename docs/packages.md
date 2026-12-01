@@ -38,10 +38,10 @@ Order of one run:
 
 ## The adapters
 
-A package value has three fields:
+A package value has these fields:
 
 - `name`: the package as the provider names it. Letters, digits, `.`, `_`, `-`, `+`, `@`, `/`, `:`, not starting with `-`, at most 128 characters. A bad name is `E_MANIFEST_INVALID`.
-- `update_policy`: `rolling`, `hold` or `native-request`. Another value is `E_MANIFEST_INVALID`. Only `packages --update` acts on it (docs/toolchains.md).
+- `update_policy`: optional, and only `rolling`. A package has no hold: dfm rolls every package manager (owner decision of 2026-11-30). `rolling` is accepted because manifests for earlier builds, which require the field, carry it. Any other value, `hold` and `native-request` included, is `E_MANIFEST_INVALID` with the fix `delete the update_policy line`, in plain `packages` and under `--update`.
 - `downgrade`: optional, kept as data.
 
 Names:

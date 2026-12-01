@@ -1257,9 +1257,9 @@ fn a_skills_entry_name_that_is_not_one_safe_component_is_refused() {
 
 #[test]
 fn package_claims_use_the_provider_identity() {
-    let declaration = |id, adapter, name, policy| {
+    let declaration = |id, adapter, name| {
         format!(
-            r#"{{ id = "{id}", kind = "package", adapter = "{adapter}", value = {{ name = "{name}", update_policy = "{policy}" }} }}"#
+            r#"{{ id = "{id}", kind = "package", adapter = "{adapter}", value = {{ name = "{name}" }} }}"#
         )
     };
     for (adapter, first, second, conflict) in [
@@ -1275,13 +1275,13 @@ fn package_claims_use_the_provider_identity() {
         ),
     ] {
         let mut set = synthetic();
-        for (id, name, policy) in [("one", first, "hold"), ("two", second, "rolling")] {
+        for (id, name) in [("one", first), ("two", second)] {
             edit(
                 &mut set,
                 PRIVATE,
                 "add",
                 "/resources/-",
-                Some(&declaration(id, adapter, name, policy)),
+                Some(&declaration(id, adapter, name)),
             );
         }
         if conflict {

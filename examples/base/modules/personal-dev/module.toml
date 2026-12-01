@@ -10,7 +10,6 @@ kind = "package"
 adapter = "homebrew/v1"
 [resources.value]
 name = "atuin"
-update_policy = "rolling"
 downgrade = "forbid"
 
 # This vault/item is deliberately nonexistent. No validation calls 1Password.

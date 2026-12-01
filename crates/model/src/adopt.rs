@@ -43,10 +43,10 @@ pub fn link_block(id: &str, target: &str, source: &str) -> String {
     )
 }
 
-/// One provider package with the same hold policy as the trial.
+/// One provider package resource block, led by a blank line.
 pub fn package_block(id: &str, adapter: &str, name: &str) -> String {
     format!(
-        "\n[[resources]]\nid = {}\nkind = \"package\"\nadapter = {}\n[resources.value]\nname = {}\nupdate_policy = \"hold\"\n",
+        "\n[[resources]]\nid = {}\nkind = \"package\"\nadapter = {}\n[resources.value]\nname = {}\n",
         quoted(id),
         quoted(adapter),
         quoted(name)

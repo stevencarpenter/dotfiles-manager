@@ -21,7 +21,7 @@ dfm adopt <trial-id> --module <module> [--file <HOME-relative-file>]... [--root 
 
 - `<trial-id>` names a record in `state/trials/`, for example `trial-tuicr`.
 - A script trial (`dfm trial --script`, docs/trial.md) is adopted with a `script/v1` declaration (see "Script trials").
-- Homebrew and mise trials add a native package resource with the recorded package name and a hold policy. The module can install the tool on another machine, including tools with no configuration files.
+- Homebrew and mise trials add a native package resource with the recorded package name. The module can install the tool on another machine, including tools with no configuration files.
 - `--module` is required. Adopt never creates a module, never edits the profile and never merges modules.
 - `--root` defaults to the root the binding records, as for `apply`. The machine must be bound.
 - Adopt never commits or pushes. The output ends with the repo paths it changed, for `git diff` and `git status`.

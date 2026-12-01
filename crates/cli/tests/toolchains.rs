@@ -48,8 +48,8 @@ id = "java"
 kind = "package"
 adapter = "mise/v1"
 [resources.value]
-name = "java"
-update_policy = "hold"
+name = "java@21.0.2"
+update_policy = "rolling"
 
 [[resources]]
 id = "nuv"
@@ -359,7 +359,7 @@ fn a_rolling_update_upgrades_mise_and_uv_tools_keeps_every_installed_version_and
     assert!(t.contains(&format!("held {JAVA}")), "{t}");
     assert!(
         t.contains(
-            "java is installed by mise/v1 and held (21.0.2, update_policy = hold); not upgraded"
+            "java@21.0.2 is installed by mise/v1 and held (21.0.2, an exact pin resolves to itself); not upgraded"
         ),
         "{t}"
     );
@@ -639,31 +639,44 @@ fn a_uv_tool_installed_from_a_git_or_path_source_is_held_and_an_unreadable_recei
     assert!(text(&o.stdout).contains("nuv is installed by uv-tool/v1 (0.5.2)"));
 }
 
+/// A package has no hold (owner decision of 2026-11-30): a manifest that still asks for one, or
+/// carries a typo, is refused with the fix, with or without --update.
 #[test]
-fn an_update_policy_the_adapters_do_not_know_is_a_manifest_error_in_both_modes() {
-    let fx = Fx::new();
-    fx.put(
-        "base/modules/extra/module.toml",
-        &EXTRA.replace("update_policy = \"hold\"", "update_policy = \"rollng\""),
-    );
-    for update in [false, true] {
-        let o = fx.preview(update);
-        assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
-        let e = stderr(&o);
-        assert!(e.contains("E_MANIFEST_INVALID"), "{e}");
-        assert!(
-            e.contains("update_policy must be rolling, hold or native-request, not rollng"),
-            "{e}"
+fn a_package_policy_other_than_rolling_is_a_manifest_error_in_both_modes() {
+    for (name, policy) in [
+        ("nuv", "hold"),
+        ("go@1.27", "native-request"),
+        ("duckdb", "rollng"),
+    ] {
+        let fx = Fx::new();
+        fx.put(
+            "base/modules/extra/module.toml",
+            &EXTRA.replace(
+                &format!("name = \"{name}\"\nupdate_policy = \"rolling\""),
+                &format!("name = \"{name}\"\nupdate_policy = \"{policy}\""),
+            ),
         );
+        for update in [false, true] {
+            let o = fx.preview(update);
+            assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+            let e = stderr(&o);
+            assert!(e.contains("E_MANIFEST_INVALID"), "{e}");
+            assert!(
+                e.contains(&format!(
+                    "update_policy = \"{policy}\" is retired: dfm rolls every package manager and holds no package. Fix: delete the update_policy line"
+                )),
+                "{e}"
+            );
+        }
+        assert!(fx.changes().is_empty(), "{}", fx.log());
     }
-    assert!(fx.changes().is_empty(), "{}", fx.log());
 }
 
 #[test]
-fn held_policies_local_builds_and_providers_without_a_rolling_path_are_kept() {
+fn exact_pins_local_builds_and_providers_without_a_rolling_path_are_kept() {
     let fx = Fx::new();
-    // A git-ref build of duckdb beside the registry versions; a policy mise/v1 does not roll; a
-    // homebrew/v1 package, which this build does not update.
+    // A git-ref build of duckdb beside the registry versions; an exact mise pin; a homebrew/v1
+    // package, which this build does not update.
     fx.installed(
         "mise",
         "duckdb 1.5.6\nduckdb ref:main\ngo 1.27.1\njava 21.0.2\n",
@@ -680,8 +693,8 @@ fn held_policies_local_builds_and_providers_without_a_rolling_path_are_kept() {
         &format!(
             "{}\n[[resources]]\nid = \"atuin\"\nkind = \"package\"\nadapter = \"homebrew/v1\"\n[resources.value]\nname = \"atuin\"\nupdate_policy = \"rolling\"\n",
             EXTRA.replace(
-                "name = \"go@1.27\"\nupdate_policy = \"rolling\"",
-                "name = \"go@1.27\"\nupdate_policy = \"native-request\""
+                "name = \"go@1.27\"",
+                "name = \"go@1.27.1\""
             )
         ),
     );
@@ -694,7 +707,7 @@ fn held_policies_local_builds_and_providers_without_a_rolling_path_are_kept() {
     );
     assert!(
         out.contains(
-            "go@1.27 is installed by mise/v1 and held (1.27.1, update_policy = native-request)"
+            "go@1.27.1 is installed by mise/v1 and held (1.27.1, an exact pin resolves to itself)"
         ),
         "{out}"
     );

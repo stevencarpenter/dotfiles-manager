@@ -425,7 +425,6 @@ fn probe_with_trials(
             }
             let mut value = Table::new();
             value.insert("name".into(), pkg.name.clone().into());
-            value.insert("update_policy".into(), "rolling".into());
             resources.insert(
                 id.clone(),
                 ResolvedResource {

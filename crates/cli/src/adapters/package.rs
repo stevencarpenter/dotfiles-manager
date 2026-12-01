@@ -97,20 +97,19 @@ pub fn name(value: &Value) -> Result<String, Refusal> {
     Ok(n.to_string())
 }
 
-/// The declared `update_policy`, one of `rolling`, `hold` and `native-request`. Any other
-/// value is a manifest error, so a typo is refused instead of holding the package silently.
-pub(super) fn policy(value: &Value) -> Result<&str, Refusal> {
-    let p = value
-        .get("update_policy")
-        .and_then(Value::as_str)
-        .unwrap_or("unset");
-    if matches!(p, "rolling" | "hold" | "native-request") {
-        Ok(p)
-    } else {
-        Err(Refusal::new(
+/// A package has no hold: dfm rolls every package manager (owner decision of 2026-11-30).
+/// `update_policy = "rolling"` is still accepted, because builds before that decision require
+/// the field; any other value is refused, so a manifest that still asks for a hold says so.
+fn update_policy(value: &Value) -> Result<(), Refusal> {
+    match value.get("update_policy") {
+        None => Ok(()),
+        Some(p) if p.as_str() == Some("rolling") => Ok(()),
+        Some(p) => Err(Refusal::new(
             Code::ManifestInvalid,
-            format!("update_policy must be rolling, hold or native-request, not {p}"),
-        ))
+            format!(
+                "update_policy = {p} is retired: dfm rolls every package manager and holds no package. Fix: delete the update_policy line"
+            ),
+        )),
     }
 }
 
@@ -1070,7 +1069,7 @@ pub(crate) fn uv_source_probe(
 ) -> Result<PackageState, Refusal> {
     let value = &r.value;
     let pkg = uv_source_name(value)?;
-    let policy = policy(value)?;
+    update_policy(value)?;
     let text = source_text(value).unwrap_or_default();
     let Some(cx) = cx else {
         if !text.starts_with("path:") {
@@ -1079,8 +1078,7 @@ pub(crate) fn uv_source_probe(
         return Ok(PackageState::Missing(Vec::new()));
     };
     let source = checked_source(r, cx)?;
-    let may_upgrade =
-        updating && policy == "rolling" && matches!(source, UvSource::Git { rev: None, .. });
+    let may_upgrade = updating && matches!(source, UvSource::Git { rev: None, .. });
     let current = match installed_uv_source(&runner.home, &pkg, (!may_upgrade).then_some(&source)) {
         Ok(s) => s,
         Err(why) => return Ok(PackageState::Unknown(why)),
@@ -1328,9 +1326,7 @@ pub(crate) fn maintain_sourced(
     }
     let state = match maintain(runner, UV_TOOL, value)? {
         // `maintain` holds every git receipt; a ref-less source is the rolling form.
-        PackageState::Held(_)
-            if matches!(source, UvSource::Git { rev: None, .. }) && policy(value)? == "rolling" =>
-        {
+        PackageState::Held(_) if matches!(source, UvSource::Git { rev: None, .. }) => {
             match (
                 probe(runner, UV_TOOL, value)?,
                 other_owner(runner, UV_TOOL, &pkg),
@@ -1485,7 +1481,7 @@ fn skipped(adapter: &str, d: &Path, shims: &Path) -> bool {
 /// does not list it.
 pub fn probe(runner: &Runner, adapter: &str, value: &Value) -> Result<PackageState, Refusal> {
     let pkg = name(value)?;
-    policy(value)?;
+    update_policy(value)?;
     let state = match adapter {
         HOMEBREW => brew_probe(runner, &pkg),
         MISE => mise_probe(runner, &pkg),
@@ -1799,9 +1795,8 @@ pub fn uninstall_formulae(runner: &Runner, names: &[String]) -> Result<(), Refus
 }
 
 /// The rolling-update view of one installed package (docs/toolchains.md): the probe, then for
-/// a listed package whether the run may ask the provider for a newer version. Only a
-/// `rolling` declaration of a mise or uv tool is `Rolling`; a held or other policy, a provider
-/// with no rolling path, an installed local build (a mise `ref:` or `path:` version of the
+/// a listed package whether the run may ask the provider for a newer version. Only a mise or uv
+/// tool can be `Rolling`; a provider with no rolling path, an installed local build (a mise `ref:` or `path:` version of the
 /// tool, inside or outside the declared prefix, which the update would not replace and the
 /// manager never removes), an exact mise pin (a declared version the listing contains as it
 /// is, which `mise install` resolves to itself), or a uv tool whose receipt names a git, path,
@@ -1810,7 +1805,7 @@ pub fn uninstall_formulae(runner: &Runner, names: &[String]) -> Result<(), Refus
 /// conflict the update must not deepen.
 pub fn maintain(runner: &Runner, adapter: &str, value: &Value) -> Result<PackageState, Refusal> {
     let pkg = name(value)?;
-    let policy = policy(value)?;
+    update_policy(value)?;
     // The mise probe narrows the listing to the declared prefix; a local build outside it
     // (`go@1.27` declared, `ref:feature` installed) holds the tool too, so the whole listing
     // is examined before the narrowing.
@@ -1829,9 +1824,6 @@ pub fn maintain(runner: &Runner, adapter: &str, value: &Value) -> Result<Package
         return Ok(state);
     };
     let held = |why: String| Ok(PackageState::Held(format!("{versions}, {why}")));
-    if policy != "rolling" {
-        return held(format!("update_policy = {policy}"));
-    }
     if !matches!(adapter, MISE | UV_TOOL) {
         return held(format!(
             "{adapter} has no rolling update path in this build"
@@ -2416,23 +2408,25 @@ mod tests {
     }
 
     #[test]
-    fn an_update_policy_outside_the_known_three_is_a_manifest_error() {
+    fn a_package_has_no_hold_and_a_policy_other_than_rolling_names_the_fix() {
         let v = |p: Option<&str>| {
             let mut t = dfm_model::resolve::Table::new();
+            t.insert("name".into(), Value::String("nuv".into()));
             if let Some(p) = p {
                 t.insert("update_policy".into(), Value::String(p.into()));
             }
             Value::Table(t)
         };
-        for good in ["rolling", "hold", "native-request"] {
-            assert_eq!(policy(&v(Some(good))).unwrap(), good);
+        // Absent rolls; `rolling` is what older manifests carry.
+        for good in [None, Some("rolling")] {
+            assert_eq!(update_policy(&v(good)), Ok(()), "{good:?}");
         }
-        for bad in [Some("rollng"), Some(""), None] {
-            let e = policy(&v(bad)).unwrap_err();
-            assert_eq!(e.code, Code::ManifestInvalid, "{bad:?}");
+        for bad in ["hold", "native-request", "rollng", ""] {
+            let e = update_policy(&v(Some(bad))).unwrap_err();
+            assert_eq!(e.code, Code::ManifestInvalid, "{bad}");
             assert!(
-                e.detail
-                    .ends_with(&format!("not {}", bad.unwrap_or("unset"))),
+                e.detail.contains(&format!("update_policy = {bad:?}"))
+                    && e.detail.ends_with("Fix: delete the update_policy line"),
                 "{}",
                 e.detail
             );
