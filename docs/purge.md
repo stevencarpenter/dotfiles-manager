@@ -6,6 +6,7 @@ The `purge` command (DFM-34, `purge <trial>` in DESIGN.md section 7) ends a tria
 | --- | --- |
 | `purge` command: arguments, facts, digest, actions, receipt | `crates/cli/src/purge_cmd.rs` |
 | Decision rules that read nothing (package, dependency, other trials, untrusted windows), with unit tests | `crates/cli/src/purge_cmd/rules.rs` |
+| The package item: provider listing, uninstall checks; only a `FreshInstall` from the rules lets it uninstall | `crates/cli/src/purge_cmd/item.rs` |
 | Provider uninstalls (`uninstall`, `uninstall_formulae`) | `crates/cli/src/adapters/package.rs` |
 | Record removal (`Store::remove_trial`), tree removal (`Dir::remove_tree`) | `crates/engine/src/store.rs`, `crates/engine/src/fsys.rs` |
 | Tests with the `brew` and `mise` look-alikes | `crates/cli/tests/trial.rs`, section "purge" |

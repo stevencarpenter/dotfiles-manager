@@ -70,12 +70,32 @@ pub(super) fn confirmed<'a>(
     Ok(found.then_some(versions))
 }
 
+/// Proof that purge may list the installed versions of a package and uninstall what the
+/// trial installed: the tool was absent before the trial, no other trial uses it, and a
+/// successful trial receipt confirms the versions. Only these rules construct one, and
+/// [`super::item::PackageItem::probe`] needs one.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FreshInstall {
+    selector: String,
+    version: String,
+}
+
+impl FreshInstall {
+    pub(super) fn selector(&self) -> &str {
+        &self.selector
+    }
+
+    pub(super) fn version(&self) -> &str {
+        &self.version
+    }
+}
+
 /// What purge does with a package before it asks the provider: keep it for a reason, or list
-/// the installed versions of `selector` and uninstall what the trial installed.
+/// the installed versions and uninstall what the trial installed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PackageRule {
     Keep(String),
-    Probe { selector: String, version: String },
+    Probe(FreshInstall),
 }
 
 /// The rule for the trial package `p` of `t`, with `verified` from [`confirmed`].
@@ -99,10 +119,10 @@ pub(super) fn package_rule(
                 "the verified install belongs to a different trial package",
             ));
         }
-        PackageRule::Probe {
+        PackageRule::Probe(FreshInstall {
             selector: v.selector.clone(),
             version: v.version.clone(),
-        }
+        })
     } else {
         PackageRule::Keep("no verified install versions and successful trial receipt".into())
     })
@@ -121,10 +141,10 @@ pub(super) fn dependency_rule<K>(
     } else if let Some(o) = used_by(others, HOMEBREW, dep) {
         PackageRule::Keep(format!("trial {o} also uses it"))
     } else if let Some(v) = verified.and_then(|v| v.dependencies.get(dep)) {
-        PackageRule::Probe {
+        PackageRule::Probe(FreshInstall {
             selector: format!("homebrew/core/{dep}"),
             version: v.clone(),
-        }
+        })
     } else {
         PackageRule::Keep("no verified dependency version".into())
     }
@@ -325,10 +345,10 @@ mod tests {
         let v = versions("homebrew/core/atuin", &[]);
         assert_eq!(
             rule(&t, &[], Some(&v)),
-            PackageRule::Probe {
+            PackageRule::Probe(FreshInstall {
                 selector: "homebrew/core/atuin".into(),
-                version: "1.0.0".into()
-            }
+                version: "1.0.0".into(),
+            })
         );
         assert_eq!(
             rule(&t, &[], None),
@@ -357,7 +377,7 @@ mod tests {
         let mise_atuin = record("f", MISE, "atuin", &[]);
         assert!(matches!(
             rule(&t, &[mise_atuin], Some(&v)),
-            PackageRule::Probe { .. }
+            PackageRule::Probe(_)
         ));
     }
 
@@ -380,10 +400,10 @@ mod tests {
         for step in [Step::Do, Step::Absent] {
             assert_eq!(
                 dependency_rule::<PackageKeep>(&step, "libsodium", &[], Some(&v)),
-                PackageRule::Probe {
+                PackageRule::Probe(FreshInstall {
                     selector: "homebrew/core/libsodium".into(),
-                    version: "1.0.20".into()
-                }
+                    version: "1.0.20".into(),
+                })
             );
         }
         assert_eq!(

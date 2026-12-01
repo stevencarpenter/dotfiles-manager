@@ -6,6 +6,7 @@
 //! removes what its observation window saw `created` below HOME, and prints the rest as
 //! `retained:`.
 
+mod item;
 mod rules;
 
 use crate::adapters::package::{self, HOMEBREW};
@@ -26,6 +27,7 @@ use dfm_model::state::{
     TrialRecord, TrialScript, WindowEntry, count_statuses, rfc3339,
 };
 use dfm_model::{Code, Exit, Refusal};
+use item::PackageItem;
 use rules::PackageRule;
 use serde_json::json;
 use std::fs;
@@ -185,20 +187,20 @@ impl Decision {
         let (
             Step::Keep(why @ (PackageKeep::SeveralVersions | PackageKeep::InexactVersion)),
             Some(e),
-        ) = (&item.step, &item.evidence)
+        ) = (item.step(), item.evidence())
         else {
             return None;
         };
         let fix = match package::uninstall_command(adapter, &e.selector, &e.installed) {
             Some(c) => format!("run {c}"),
-            None => format!("uninstall {} with {adapter} by hand", visible(&item.name)),
+            None => format!("uninstall {} with {adapter} by hand", visible(item.name())),
         };
         Some(Refusal::new(
             Code::Conflict,
             format!(
                 "trial {id} cannot end: {} {}: {} (trial version {}; installed: {}). Nothing was changed. Fix: {fix}, then run dfm purge {id} again. To keep the tool, adopt the trial instead",
                 adapter,
-                visible(&item.name),
+                visible(item.name()),
                 visible(&why.to_string()),
                 visible(&e.version),
                 visible(&e.installed.join(", ")),
@@ -268,99 +270,6 @@ fn line<K: std::fmt::Display>(out: &mut dyn Write, what: &str, s: &Step<K>) -> s
         Step::Do => writeln!(out, "action: {what}"),
         Step::Absent => writeln!(out, "nothing: {what} (already absent)"),
         Step::Keep(why) => writeln!(out, "keep: {what}: {}", visible(&why.to_string())),
-    }
-}
-
-struct VersionEvidence {
-    selector: String,
-    version: String,
-    installed: Vec<String>,
-}
-
-struct PackageItem {
-    name: String,
-    step: Step<PackageKeep>,
-    evidence: Option<VersionEvidence>,
-}
-
-impl PackageItem {
-    fn keep(name: &str, why: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            step: Step::Keep(PackageKeep::Retained(why.into())),
-            evidence: None,
-        }
-    }
-
-    fn probe(
-        runner: &Runner,
-        adapter: &str,
-        name: &str,
-        selector: &str,
-        version: &str,
-    ) -> Result<Self, Refusal> {
-        let installed = package::trial_versions(runner, adapter, selector)?;
-        let step = rules::probe_step(adapter, version, &installed);
-        Ok(Self {
-            name: name.into(),
-            step,
-            evidence: Some(VersionEvidence {
-                selector: selector.into(),
-                version: version.into(),
-                installed,
-            }),
-        })
-    }
-
-    fn json(&self) -> serde_json::Value {
-        json!({"name": self.name, "step": step_json(&self.step), "versions": self.evidence.as_ref().map(|v| json!({"selector": v.selector, "trial_version": v.version, "installed": v.installed}))})
-    }
-
-    fn print(&self, out: &mut dyn Write, action: &str) -> std::io::Result<()> {
-        let mut what = format!("{action} {}", visible(&self.name));
-        if let Some(e) = &self.evidence {
-            what.push_str(&format!(
-                " (trial version {}; installed: {})",
-                visible(&e.version),
-                visible(&e.installed.join(", "))
-            ));
-        }
-        line(out, &what, &self.step)
-    }
-
-    fn check_before(&self, runner: &Runner, adapter: &str) -> Result<(&str, &[String]), Refusal> {
-        let e = self
-            .evidence
-            .as_ref()
-            .filter(|_| self.step == Step::Do)
-            .ok_or_else(|| Refusal::new(Code::StateInvalid, "uninstall lacks verified versions"))?;
-        if package::trial_versions(runner, adapter, &e.selector)? != e.installed {
-            return Err(Refusal::new(
-                Code::PlanStale,
-                format!(
-                    "the installed versions of {} changed after approval",
-                    self.name
-                ),
-            ));
-        }
-        Ok((&e.selector, &e.installed))
-    }
-
-    fn check_after(&self, runner: &Runner, adapter: &str) -> Result<(), Refusal> {
-        let e = self
-            .evidence
-            .as_ref()
-            .ok_or_else(|| Refusal::new(Code::StateInvalid, "uninstall lacks verified versions"))?;
-        if !package::trial_versions(runner, adapter, &e.selector)?.is_empty() {
-            return Err(Refusal::new(
-                Code::IoFailed,
-                format!(
-                    "postcondition failed: {} has unexpected versions after uninstall",
-                    self.name
-                ),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -1373,17 +1282,17 @@ fn decide(f: &Facts<'_>, store: &Store) -> Result<(TrialRecord, Decision), Refus
             let verified = rules::confirmed(&t, p, &receipts)?;
             let item = match rules::package_rule(&t, p, &others, verified)? {
                 PackageRule::Keep(why) => PackageItem::keep(&p.name, why),
-                PackageRule::Probe { selector, version } => {
-                    PackageItem::probe(runner, &p.adapter, &p.name, &selector, &version)?
+                PackageRule::Probe(fresh) => {
+                    PackageItem::probe(runner, &p.adapter, &p.name, fresh)?
                 }
             };
             for d in p.install.iter().flat_map(|i| &i.dependencies) {
                 stop()?;
                 deps.push(
-                    match rules::dependency_rule(&item.step, d, &others, verified) {
+                    match rules::dependency_rule(item.step(), d, &others, verified) {
                         PackageRule::Keep(why) => PackageItem::keep(d, why),
-                        PackageRule::Probe { selector, version } => {
-                            PackageItem::probe(runner, HOMEBREW, d, &selector, &version)?
+                        PackageRule::Probe(fresh) => {
+                            PackageItem::probe(runner, HOMEBREW, d, fresh)?
                         }
                     },
                 );
@@ -1723,9 +1632,9 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
 
     let journaled = (|| -> Result<(), Refusal> {
         if let Some((adapter, item)) = &locked.package
-            && item.step == Step::Do
+            && *item.step() == Step::Do
         {
-            let failed = act("uninstall", adapter, &item.name, vec![], false, &|| {
+            let failed = act("uninstall", adapter, item.name(), vec![], false, &|| {
                 let (selector, versions) = item.check_before(&runner, adapter)?;
                 package::uninstall_versions(&runner, adapter, selector, versions)?;
                 item.check_after(&runner, adapter)
@@ -1736,12 +1645,16 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
         }
         // Brew checks dependents against the whole set. A refusal keeps each dependency
         // another installed formula still needs.
-        let deps: Vec<_> = locked.deps.iter().filter(|d| d.step == Step::Do).collect();
+        let deps: Vec<_> = locked
+            .deps
+            .iter()
+            .filter(|d| *d.step() == Step::Do)
+            .collect();
         let remove_deps = |items: &[&PackageItem]| {
             let mut names = Vec::new();
             for item in items {
                 item.check_before(&runner, HOMEBREW)?;
-                names.push(item.name.clone());
+                names.push(item.name().to_string());
             }
             package::uninstall_formulae(&runner, &names)?;
             for item in items {
@@ -1750,17 +1663,13 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             Ok(())
         };
         if !deps.is_empty() {
-            let names = deps
-                .iter()
-                .map(|d| d.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let names = deps.iter().map(|d| d.name()).collect::<Vec<_>>().join(" ");
             let failed = act("uninstall", HOMEBREW, &names, vec![], true, &|| {
                 remove_deps(&deps)
             })?;
             if failed == Some(Code::Conflict) {
                 for item in &deps {
-                    act("uninstall", HOMEBREW, &item.name, vec![], true, &|| {
+                    act("uninstall", HOMEBREW, item.name(), vec![], true, &|| {
                         remove_deps(std::slice::from_ref(item))
                     })?;
                 }
