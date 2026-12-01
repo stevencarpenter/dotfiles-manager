@@ -41,7 +41,7 @@ DESIGN.md section 7: "Only configuration work belongs in a normal config plan." 
 | `packages` | `packages` | `package` ([docs/packages.md](packages.md)) |
 | `services` | `services` | `service` ([docs/lifecycle.md](lifecycle.md)) |
 
-An `application` resource is in no scope. The `packages` and `services` plans first ask the providers read-only (they start processes, unlike `plan`). A scope other than `config` plans no removal.
+The `packages` and `services` plans first ask the providers read-only (they start processes, unlike `plan`). A scope other than `config` plans no removal.
 
 ## What a plan contains
 

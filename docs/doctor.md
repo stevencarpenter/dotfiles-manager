@@ -66,7 +66,7 @@ The report also carries two header facts of the inspection: `observed_unix`, the
 | `module` | Each selected module | OK `D_OK`. |
 | `resource` | A package, from the provider's read-only listing | Not required. OK `D_OK` with the provider and the installed version. WARN `D_PLAN_PENDING` when the provider does not list it. WARN `E_CONFLICT` when an executable of its name has another owner: an interfering installation, reported and never adopted. WARN `E_CONFLICT`, `E_SOURCE_UNTRUSTED`, `E_PLATFORM_UNSUPPORTED` or `E_PRIVILEGE_UNSUPPORTED` when `packages` would block it. UNKNOWN `E_PROBE_FAILED` when the probe cannot decide. ERROR `E_MANIFEST_INVALID` for a bad declaration. The detail ends with the executable PATH selects (see the next paragraph). |
 | `resource` | A service, from the launcher's read-only report | Not required. OK `D_OK` when the launcher holds the declared definition in the wanted state. WARN `D_PLAN_PENDING` when it is not loaded. WARN `E_CONFLICT` when it is loaded and not running, loaded from another definition (reported, never adopted), or a prerequisite is missing. UNKNOWN `E_PROBE_FAILED` and ERROR `E_MANIFEST_INVALID` as for a package. The detail names the program the definition runs when it was read. |
-| `resource` | Any other resource that is not a file output (application and similar) | UNKNOWN `D_PROBING_NOT_BUILT`, not required. N/A `D_NA_SENSITIVE` when it is sensitive, and a sensitive package or service gets this row too. |
+| `resource` | Any other resource that is not a file output and has no probe result | UNKNOWN `D_PROBING_NOT_BUILT`, not required. N/A `D_NA_SENSITIVE` when it is sensitive, and a sensitive package or service gets this row too. |
 | `plan` | The plan could not be made | ERROR with the planner's code. UNKNOWN `E_OBSERVATION_UNKNOWN`. UNKNOWN `D_DEPENDS_UNKNOWN` after a profile failure. |
 | `output` | A planner blocker | ERROR with the blocker's code (`E_CONFLICT`, `E_PARENT_UNSAFE`, `E_TARGET_RESERVED`, and so on). The blocker's correction is the fix. |
 | `output` | A name beside an owned output or an open-intent path with the older staged-copy shape `.<name>.<digits>.<digits>.<digits>.tmp` or `.stage` | WARN `D_STAGED_COPY`. Fix: "A staged copy from an interrupted run; check it, then remove it by hand." Doctor lists each directory once and reads no content. A directory with more than 100000 entries (names that are not UTF-8 count too) is read only in part, and doctor adds one partial WARN `D_STAGED_COPY` row for it. Nothing sweeps such a name, because a user file can have the same shape. |
@@ -170,7 +170,7 @@ Each row starts a line with `STATUS CODE kind`. Indented lines follow: `subject:
 
 A row for these is UNKNOWN `D_PROBING_NOT_BUILT` and not required, or it is absent.
 
-- Applications and the other resource kinds that are not packages, services or file outputs.
+- A package or a service whose provider probe was refused. The `package probes` or `service probes` row gives the refusal.
 - The version a shim would select: doctor does not parse version-manager configuration and runs no shim. The wanted version is not compared, and no running version is read beyond the service report's state.
 - `explain` does not use the inspection.
 - Remote eligibility and update freshness.

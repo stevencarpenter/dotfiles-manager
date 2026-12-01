@@ -1007,6 +1007,12 @@ fn c04_unsupported_adapters_are_refused() {
             "\"nope/v1\"",
             "adapter `nope/v1` is not built into this manager",
         ),
+        // Retired with Firstmate: a manifest that still names it is refused.
+        (
+            "/resources/0/adapter",
+            "\"firstmate-native/v1\"",
+            "adapter `firstmate-native/v1` is not built into this manager",
+        ),
         (
             "/resources/0/kind",
             "\"render\"",

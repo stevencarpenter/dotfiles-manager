@@ -472,20 +472,6 @@ pub fn registry() -> Vec<Adapter> {
             generator: None,
         },
         Adapter {
-            spec: spec(
-                "firstmate-native/v1",
-                "application",
-                TargetRule::Forbidden,
-                Claims::None,
-                Schema::Table(vec![
-                    field("name", Schema::Str, true),
-                    field("update_policy", Schema::Str, true),
-                    field("completion", Schema::Str, true),
-                ]),
-            ),
-            generator: None,
-        },
-        Adapter {
             spec: service(
                 service::LAUNCHD,
                 vec![

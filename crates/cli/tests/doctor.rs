@@ -400,14 +400,6 @@ fn sensitive_resources_are_not_applicable_and_read_no_content() {
     assert!(!na("D_NA_SENSITIVE").is_empty(), "{rows:#?}");
     assert!(na("D_NA_SENSITIVE").iter().all(|r| r["status"] == "N/A"));
     assert!(na("D_NA_GENERATED").is_empty(), "{rows:#?}");
-    // Tools and applications are not probed: UNKNOWN, and not required.
-    let probe = na("D_PROBING_NOT_BUILT");
-    assert!(!probe.is_empty());
-    assert!(
-        probe
-            .iter()
-            .all(|r| r["status"] == "UNKNOWN" && r["required"] == false)
-    );
 }
 
 #[test]

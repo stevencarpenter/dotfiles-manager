@@ -110,7 +110,6 @@ The manager does not interpolate arbitrary strings. Adapters may support documen
 | `distribution` | `skills/v1` | Expand named entries into exact destination claims; preserve unmanaged skills and enforce source trust. |
 | `secret` | `op-template/v1` | Authenticate only during explicit secret application; never reveal values in plans or receipts. |
 | `package` | `homebrew/v1`, `mise/v1`, `apt/v1` | One owner for a package; installation, update policy, and observed version remain distinct. |
-| `application` | `firstmate-native/v1` | Delegate lifecycle to the native updater and distinguish queued requests from completed updates. |
 
 These identifiers specify contracts and are not an exhaustive first-implementation provider list. The registry of shipped adapters is `crates/cli/src/adapters.rs`; [docs/adapters.md](docs/adapters.md) and the per-feature documents describe each one. The first implementation must cover every managed version source in its supported target profiles, including module Git sources, package/input pins, runtimes, application plugins/extensions, and skills. An unsupported managed source is a coverage failure, not a silent exclusion from `update`.
 

@@ -97,7 +97,7 @@ impl Scope {
                 "secret output: destination and mode only; rendering needs the secrets command"
                     .to_string()
             }
-            "package" | "application" => format!("{} is provisioning", r.kind),
+            "package" => "package is provisioning".to_string(),
             "service" => "service is lifecycle".to_string(),
             k => format!("{k} is configuration"),
         };
@@ -2775,9 +2775,6 @@ mod tests {
         }
         assert!(Scope::Secrets.covers(&of_kind("secret")));
         assert!(Scope::Packages.covers(&of_kind("package")));
-        for scope in [Scope::Config, Scope::Secrets, Scope::Packages] {
-            assert!(!scope.covers(&of_kind("application")), "{scope:?}");
-        }
         // The configuration plan keeps the original secret text; other scopes say which plan.
         assert_eq!(
             Scope::Config.excuse(&of_kind("secret")),
@@ -2807,8 +2804,6 @@ mod tests {
             assert!(Scope::Sync.covers(&of_kind(kind)), "{kind}");
             assert_eq!(Scope::of(kind), Some(scope), "{kind}");
         }
-        assert!(!Scope::Sync.covers(&of_kind("application")));
-        assert_eq!(Scope::of("application"), None);
         let ranks: Vec<u8> = [
             Scope::Config,
             Scope::Packages,
