@@ -9,8 +9,9 @@ The upgrade step of `dfm sync` (DFM-31; the `mise`, `rustup`, `uv` and `npm` upd
 | One updater: `run`, `preview`, `Row`, the source check `trust_notes`; the shared outdated-list flow `roll` (mise, rustup, npm) | `crates/cli/src/adapters/updater.rs` |
 | Source identities and grants | `crates/model/src/lock.rs` (`source_identity`, `Grants`) |
 | The step in sync: `upgrade`, `upgrade_preview` | `crates/cli/src/sync_cmd.rs` |
+| Which updater may start (see "Order"): `Schedule` | `crates/cli/src/sync_cmd/schedule.rs` |
 | Doctor's `D_UPGRADE` row | `crates/cli/src/doctor_cmd.rs` |
-| Tests with look-alike updaters | `crates/cli/src/adapters/updater.rs` (unit), `crates/cli/tests/sync.rs` (the upgrade section) |
+| Tests with look-alike updaters | `crates/cli/src/adapters/updater.rs` (unit), `crates/cli/tests/sync.rs` (the upgrade section); the start rule alone: `crates/cli/src/sync_cmd/schedule.rs` (unit) |
 
 ## Declaring the updaters
 

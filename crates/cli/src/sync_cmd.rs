@@ -10,8 +10,10 @@
 //! the pin is never rewritten.
 
 mod pending_copy;
+mod schedule;
 
 use self::pending_copy::PendingCopy;
+use self::schedule::Schedule;
 use crate::adapters::{checkout, secret, updater};
 use crate::git::{
     Git, LOCK_FILE, git_ignores, guarded_checkouts, nested_paths, no_sync_sources, overlaps_source,
@@ -2312,55 +2314,32 @@ fn upgrade(
         result: state::RunResult::from_operations(&[]),
         operations: Vec::new(),
     };
-    // The updaters run concurrently where they do not conflict (docs/upgrade.md, "Order"): each
-    // one starts when every earlier declared updater it conflicts with has ended. Worker threads
-    // only run updaters; this thread starts them, reads the tracked-file guard, writes the
-    // receipts and prints the rows, in the order the updaters end.
+    // The updaters run concurrently where `Schedule` lets them. Worker threads only run
+    // updaters; this thread starts them, reads the tracked-file guard, writes the receipts and
+    // prints the rows, in the order the updaters end.
     let n = updaters.len();
-    let mut slots = vec![Slot::Waiting; n];
+    let mut schedule = Schedule::new(&updaters);
     let mut operations: Vec<Option<state::OperationRecord>> = vec![None; n];
     let mut warnings: Vec<Option<String>> = vec![None; n];
     let mut guard = Guard::default();
     // The first error of the step itself (a receipt that cannot be written, failed output). No
     // updater starts after it; the running ones end and are recorded, then the step fails.
     let mut halted: Option<Refusal> = None;
-    // What brew's upgrade touches, once brew said it: an updater that needs none of those
-    // formulae (`updater::brew_formulae`) does not wait for brew.
-    let mut touched: Option<BTreeSet<String>> = None;
     std::thread::scope(|s| {
         let mut ready = std::collections::VecDeque::new();
         // Rows whose guard read failed while brew ran, read again when brew ends.
         let mut parked: Vec<(usize, updater::Row, Duration)> = Vec::new();
-        let mut left = n;
-        while left > 0 {
+        while schedule.left() > 0 {
             let stopped = dfm_engine::signal::requested().is_some();
             // Rows in hand are recorded first: a parked row is read again before an updater
             // that waited for brew to end starts, so that updater is not charged for its change.
-            let dispatch = if ready.is_empty() { n } else { 0 };
-            for i in 0..dispatch {
-                if slots[i] != Slot::Waiting {
-                    continue;
-                }
-                if halted.is_some() {
-                    slots[i] = Slot::Done;
-                    left -= 1;
-                    continue;
-                }
+            let start = if ready.is_empty() {
+                schedule.start(!parked.is_empty())
+            } else {
+                Vec::new()
+            };
+            for i in start {
                 let u = updaters[i];
-                // Not while a row is parked: its read waits for brew, and an updater started now
-                // would share that window.
-                let released = parked.is_empty()
-                    && touched.as_ref().is_some_and(|t| {
-                        updater::brew_formulae(u).is_some_and(|f| f.iter().all(|x| !t.contains(*x)))
-                    });
-                if (0..i).any(|j| {
-                    slots[j] != Slot::Done
-                        && updaters[j].conflicts(u)
-                        && !(released && updaters[j] == Updater::Brew && slots[j] == Slot::Running)
-                }) {
-                    continue;
-                }
-                slots[i] = Slot::Running;
                 // A stopped run starts no more commands: the row is the pending "not started".
                 if stopped {
                     ready.push_back((i, updater::run(u, &env), Duration::ZERO));
@@ -2383,7 +2362,7 @@ fn upgrade(
                     let _ = tx.send(Msg::Row(i, row, clock.elapsed()));
                 });
             }
-            if left == 0 {
+            if schedule.left() == 0 {
                 break;
             }
             let (i, mut row, took) = match ready.pop_front() {
@@ -2394,7 +2373,7 @@ fn upgrade(
                 {
                     Msg::Row(i, row, took) => (i, row, took),
                     Msg::Brew(t) => {
-                        touched = Some(t);
+                        schedule.brew_touches(t);
                         continue;
                     }
                 },
@@ -2415,11 +2394,7 @@ fn upgrade(
                     }
                     // While brew runs, its upgrade of git can break both reads: the row waits
                     // until brew ends and is read again then.
-                    Err(_)
-                        if (0..n).any(|j| {
-                            j != i && updaters[j] == Updater::Brew && slots[j] == Slot::Running
-                        }) =>
-                    {
+                    Err(_) if schedule.brew_runs_beside(i) => {
                         parked.push((i, row, took));
                         continue;
                     }
@@ -2436,8 +2411,7 @@ fn upgrade(
                     }
                 }
             }
-            slots[i] = Slot::Done;
-            left -= 1;
+            schedule.end(i);
             guard.active.remove(&i);
             if u == Updater::Brew {
                 ready.extend(parked.drain(..));
@@ -2508,6 +2482,7 @@ fn upgrade(
             };
             if let Err(e) = record() {
                 halted.get_or_insert(e);
+                schedule.halt();
             }
         }
     });
@@ -2547,14 +2522,6 @@ enum Msg {
     Row(usize, updater::Row, Duration),
     /// brew is about to upgrade, touching these formulae of `updater::brew_formulae`.
     Brew(BTreeSet<String>),
-}
-
-/// Where one updater of the upgrade step is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    Waiting,
-    Running,
-    Done,
 }
 
 /// The tracked-file guard of concurrent updaters (docs/upgrade.md, "Tracked files"). A change
