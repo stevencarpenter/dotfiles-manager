@@ -11,15 +11,15 @@ The Rust CLI builds, installs in isolation with `scripts/bootstrap.sh`, and runs
 | `dfm bind`, `dfm binding` | Record (or show) the profile, the machine identity and the checkout root. Every command that reads sources uses that root when `--root` is not given. | [bootstrap](docs/bootstrap.md) |
 | `dfm explain <resource-or-target>` | Read-only. Print ownership, permitted changes, provenance and native precedence for one resource or output path. | [resolver](docs/resolver.md) |
 | `dfm plan` | Read-only. Validate claims, topology and ownership, and print the typed plan with its digest. The text lists the `planned`, `blocked` and `held` rows and each `current` removal, and counts the rest; `--all` lists every row, and `--json` holds all of them. `--against <saved plan>` exits 3 when any input changed. | [planner](docs/planner.md) |
-| `dfm apply` | Publish file links and generated files (`git-config/v1`, `text-fragments/v1`, and the `claude-settings/v1` merge of `.claude/settings.json`). Remove outputs the manager owned before. | [apply](docs/apply.md), [adapters](docs/adapters.md) |
+| `dfm apply` | Publish file links and generated files (`git-config/v1`, `text-fragments/v1`, and the `claude-settings/v1`, `codex-hooks/v1` and `omlx-model-settings/v1` merges). Remove outputs the manager owned before. | [apply](docs/apply.md), [adapters](docs/adapters.md) |
 | `dfm doctor`, `dfm status` | Read-only. Report evidence-backed health of the binding, the state store, active trials, the resolved profile, the plan, each owned output, and each package and service from the read-only provider probes, with the PATH and observation time in the header. `--json` prints one document. | [doctor](docs/doctor.md) |
 | `dfm secrets` | Render `op-template/v1` files through the 1Password CLI. A session gate runs before any write. No secret value or unsalted hash is printed or stored. | [secrets](docs/secrets.md) |
-| `dfm packages` | Install missing `homebrew/v1`, `mise/v1`, `uv-tool/v1` and `duckdb-extension/v1` packages. Switching an installed uv tool to a different source requires `--allow-adopt`. `apt/v1` is probe-only. | [packages](docs/packages.md) |
-| `dfm packages --update` | Upgrade each installed mise or uv tool declared rolling to the newest version its provider resolves. Installed versions stay. A held tool or a local build is kept. | [toolchains](docs/toolchains.md) |
-| `dfm services` | Start declared `launchd-agent/v1` and `brew-service/v1` services that the launcher does not hold. Restart only on `--restart` with `--allow-disruptive`. An unconfirmed request is `pending` (exit 5). | [lifecycle](docs/lifecycle.md) |
-| `dfm trial <package>` | Try a tool without a module. Ask `homebrew/v1` and `mise/v1` which one can install it, record a baseline in `state/trials/`, then install it when no provider has it. | [trial](docs/trial.md) |
+| `dfm packages` | Install missing `homebrew/v1`, `mise/v1`, `uv-tool/v1`, `git-checkout/v1`, `duckdb-extension/v1` and `script/v1` packages. Switching an installed uv tool to a different source requires `--allow-adopt`. `apt/v1` is probe-only. | [packages](docs/packages.md) |
+| `dfm packages --update` | Upgrade each installed declared mise or uv tool to the newest version its provider resolves. Installed versions stay. An exact pin, a local build or a uv tool with a pinned source is kept. | [toolchains](docs/toolchains.md) |
+| `dfm services` | Start declared `launchd-agent/v1`, `brew-service/v1` and `omlx-app/v1` services that the launcher does not hold. Restart only on `--restart` with `--allow-disruptive`. An unconfirmed request is `pending` (exit 5). | [lifecycle](docs/lifecycle.md) |
+| `dfm trial <package>` | Try a tool without a module. Ask `homebrew/v1` and `mise/v1` which one can install it, record a baseline in `state/trials/`, then install it when no provider has it. With `--script <url>`, run an install script in a sandbox and record what it changed below HOME. | [trial](docs/trial.md) |
 | `dfm adopt <trial-id> --module <module>` | Promote a trial into a module: copy the files the trial created or changed into the module's `home/`, append `fs-link/v1` blocks and the provider’s package declaration to its manifest, and update an existing Brewfile for Homebrew, scan them with `gitleaks`, replace the live files with dfm links and end the trial. Nothing is committed. | [adopt](docs/adopt.md) |
-| `dfm purge <trial-id>` | End a trial: uninstall the exact package and dependency versions confirmed by its trial receipt, remove the configuration and data paths that were absent before the trial, and remove the trial record; for a script trial, remove what its completed observation window saw created below HOME and print the rest as retained. A missing window retains all files. Anything that existed before the trial is kept. | [purge](docs/purge.md) |
+| `dfm purge <trial-id>` | End a trial: uninstall the package and dependency versions confirmed by its trial receipt (or the one version a later update left), remove the configuration and data paths that were absent before the trial, and remove the trial record; for a script trial, remove what its completed observation window saw created below HOME and print the rest as retained. A missing window retains all files. Anything that existed before the trial is kept. | [purge](docs/purge.md) |
 | `dfm sync` | The one daily command, and the only one that runs without a digest. Fetch the sources that `dotfiles-manager.lock` declares into staging and plan four scopes: configuration, packages, secrets and services. Print the plans, fast-forward the checkouts, then run the scopes in that order. One sync receipt records the source revisions, approved digest and operations across the four scopes. A failed scope stops the later ones. Without a 1Password session the secrets are skipped, a blocked packages, secrets or services plan does not run, and an adoption or takeover without `--allow-adopt` is withheld; each is warned at the end of the output. A restart runs only on `--restart`. A new origin needs `--trust-origin` before any fetch. Then the updaters the profile declares run (agents, brew, cargo, checkouts, claude, codex, go, lefthook, mise, npm, opencode, rustup, side-channels, skills, uv), unless `--no-upgrade` is given. | [sync](docs/sync.md), [upgrade](docs/upgrade.md) |
 | `dfm state check`, `recover`, `resolve` | Check the state store and settle journal entries that ended unknown. | [state](docs/state.md) |
 | `dfm self-update` | Rebuild and install the manager from the HEAD (or `--commit`) of a local checkout through that commit's `scripts/bootstrap.sh`. It never pulls. | [bootstrap](docs/bootstrap.md#self-update) |
@@ -40,7 +40,7 @@ Approval rules of `sync`, the daily command:
 Rules for every command:
 
 - `--preview` prints the plan and changes nothing.
-- Exit codes: 0 ok, 1 failed, 2 usage, 3 blocked before mutation, 4 declined, 5 pending, 130 interrupted, 143 terminated.
+- Exit codes: 0 ok, 1 failed, 2 usage, 3 blocked before mutation, 4 declined, 5 pending, 130 interrupted, 143 terminated. One exception: `dfm state recover` exits 3 while an entry stays open, after it journals the entries it settled ([state](docs/state.md)).
 
 `dfm --help` prints the full command reference.
 
@@ -57,7 +57,7 @@ The owner requires four workflows for first delivery on both machines, plus full
 
 `crates/cli/tests/workflows.rs` runs the four workflows end to end through the built `dfm` binary in one isolated HOME. It uses a public and a private `file://` remote and provider look-alikes, so it needs no network, real provider or vault. One test runs the sequence sync, update, trial, adopt, purge and doctor, and checks that the private bytes and the rendered secret never reach command output, the state directory or the public remote. The other tests show that `plan`, `explain`, `doctor` and `status` start no network program and change nothing. They also show that an unknown required observation and a module path outside the bundle block the plan, and that a public profile resolves without the private source. Without an approval, no command waits for input or changes the machine. A missing vault session or provider is reported and nothing is forged. `crates/cli/tests/services.rs` shows that a pending service start stays pending in doctor and in the next plan.
 
-`claude-settings/v1` is the only merge adapter.
+The merge adapters are `claude-settings/v1`, `codex-hooks/v1` and `omlx-model-settings/v1` ([adapters](docs/adapters.md)).
 
 Native evidence on the personal M5 (receipts in `~/.local/state/dotfiles-manager/state/receipts/`):
 
@@ -112,12 +112,12 @@ Environment variables of the gate:
 
 - The gate runs `cargo test --locked --features dfm-cli/test-isolation`. The CLI and differential test targets need that feature; a plain `cargo test` skips them.
 - The install tests need crates.io, so they are `#[ignore]`d and `network-tests` runs them with `-- --ignored`. `DFM_SKIP_NETWORK_TESTS=1` skips it and prints `SKIPPED: network install test`. `DFM_NETWORK_THREADS` sets how many run at once (default 4).
-- `DFM_TEST_ARCHIVE` and `DFM_TEST_PARTITION` are for hosted CI. The `rust-archive` step builds the test set once into a [cargo-nextest](https://nexte.st) archive and runs the doc tests. With `DFM_TEST_ARCHIVE` set, `rust-tests` and `network-tests` run the part `DFM_TEST_PARTITION` of that archive instead of `cargo test`: `solo` runs only the release-graph gate test, and a nextest partition such as `count:2/4` runs its share of every other test. Each test then runs in its own process. Local runs do not need nextest.
+- `DFM_TEST_ARCHIVE` and `DFM_TEST_PARTITION` are for hosted CI. The `rust-archive` step builds the test set once into a [cargo-nextest](https://nexte.st) archive and runs the doc tests. With `DFM_TEST_ARCHIVE` set, `rust-tests` and `network-tests` run the part `DFM_TEST_PARTITION` of that archive instead of `cargo test`: `solo` runs only the release-graph gate test, and a nextest partition such as `hash:2/9` (the test jobs) or `count:2/5` (the install-test jobs) runs its share of every other test. Each test then runs in its own process. Local runs do not need nextest.
 - The `scripts` step fails when `shellcheck` is missing. `DFM_SKIP_SHELLCHECK=1` skips it and prints `SKIPPED: shellcheck`.
 
 ### Fixture checker
 
-`scripts/check_examples.py` uses Python 3.14 and the standard library. It checks TOML syntax, document shapes, local references, source containment, resource IDs, policy pointers and acceptance-fixture structure. It reports 15 manifests, 8 modules and 16 acceptance-case definitions, rejects nine malformed variants and accepts one profile without overrides. It does not run composition, evaluate the case expectations, contact package managers or vaults, or touch a live HOME. `cargo test -p dfm-cli --test resolver` executes the 16 cases against in-memory copies.
+`scripts/check_examples.py` uses Python 3.14 and the standard library. It checks TOML syntax, document shapes, local references, source containment, resource IDs, policy pointers and acceptance-fixture structure. It reports 20 manifests, 10 modules and 16 acceptance-case definitions, rejects nine malformed variants and accepts one profile without overrides. It does not run composition, evaluate the case expectations, contact package managers or vaults, or touch a live HOME. `cargo test -p dfm-cli --test resolver` executes the 16 cases against in-memory copies.
 
 ### Hosted CI
 
@@ -126,7 +126,6 @@ Environment variables of the gate:
 ## Documentation
 
 - [Design contract](DESIGN.md): requirements, manifest semantics, lifecycle and migration boundaries.
-- [Repo map](docs/repo-map-v7.html): a generated HTML page of the crates, the command flows, the recovery flows and what is built. Open the file in a browser.
 - [Delivery roadmap](docs/roadmap.json) and [review record](docs/roadmap-review.md): M5 and M3 task contracts and evidence gates. Kaneo DFM is the authoritative backlog.
 - [Checklist completion contract](docs/checklist-state.md): live Kaneo acceptance checkboxes are the sole completion state.
 - [Inventory classification](INVENTORY.md) and [generated-dotfiles audit](docs/generated-dotfiles-audit.md): the existing dotfiles sorted into invariants, defaults, modules and unmanaged state.

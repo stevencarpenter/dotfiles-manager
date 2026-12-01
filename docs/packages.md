@@ -6,7 +6,7 @@ The `homebrew/v1`, `mise/v1`, `uv-tool/v1`, `apt/v1`, `git-checkout/v1`, `duckdb
 | --- | --- |
 | `Scope::Packages`, `PackageState`, `Action::Install` and the package decision (`Planner::package`) | `crates/model/src/plan/` |
 | Probes, the other-owner check and installs | `crates/cli/src/adapters/package.rs` |
-| The `script/v1` declaration, probe and install | `crates/cli/src/adapters/script.rs`, with the fetch, environment, sandbox profile and confined run of `crates/cli/src/trial_cmd/script.rs` |
+| The `script/v1` declaration, probe and install | `crates/cli/src/adapters/script.rs`, with the download, environment, sandbox profile and confined run of `crates/cli/src/sandbox.rs` |
 | `Generator::installs`, `Generator::probe`, `Generator::install` | `crates/engine/src/generate.rs` |
 | Execution (`try_install`: re-probe, intent, install, re-probe, outcome) | `crates/engine/src/apply.rs` |
 | `packages` command (`apply` over the packages scope) | `crates/cli/src/apply_cmd.rs`, `crates/cli/src/lib.rs` |
@@ -38,10 +38,10 @@ Order of one run:
 
 ## The adapters
 
-A package value has three fields:
+A package value has these fields:
 
 - `name`: the package as the provider names it. Letters, digits, `.`, `_`, `-`, `+`, `@`, `/`, `:`, not starting with `-`, at most 128 characters. A bad name is `E_MANIFEST_INVALID`.
-- `update_policy`: `rolling`, `hold` or `native-request`. Another value is `E_MANIFEST_INVALID`. Only `packages --update` acts on it (docs/toolchains.md).
+- `update_policy`: optional, and only `rolling`. A package has no hold: dfm rolls every package manager (owner decision of 2026-11-30). `rolling` is accepted because manifests for earlier builds, which require the field, carry it. For the same reason `dfm adopt` still writes it (docs/adopt.md). Any other value, `hold` and `native-request` included, is `E_MANIFEST_INVALID` with the fix `delete the update_policy line`, in plain `packages` and under `--update`.
 - `downgrade`: optional, kept as data.
 
 Names:

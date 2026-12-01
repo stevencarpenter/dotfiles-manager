@@ -4,7 +4,7 @@
 
 use dfm_engine::proc::{End, Output, Request, Runner};
 use dfm_model::Code;
-use dfm_model::lock::{Grants, NPM_REGISTRY, git_identity, trust_command};
+use dfm_model::lock::{Grants, NPM_REGISTRY, git_identity, mask_userinfo, trust_command};
 use dfm_model::state::Status;
 use dfm_model::updater::Updater;
 use std::collections::{BTreeMap, BTreeSet};
@@ -394,8 +394,14 @@ fn call_at(
     ok: &[i32],
     dir: Option<&Path>,
 ) -> Result<Output, (String, bool)> {
-    let what = std::iter::once(program)
-        .chain(a.iter().map(String::as_str))
+    let what = std::iter::once(program.to_string())
+        .chain(a.iter().map(|s| {
+            if s.contains("://") {
+                mask_userinfo(s)
+            } else {
+                s.clone()
+            }
+        }))
         .collect::<Vec<_>>()
         .join(" ");
     let req = Request {
@@ -1265,17 +1271,24 @@ fn uv(mut d: Draft, env: &Env) -> Row {
         Ok(l) => l,
         Err(e) => return d.stop(e),
     };
-    let mut changed = false;
+    let (mut changed, mut gone) = (false, false);
     for (name, v) in &before {
-        if let Some((_, now)) = after.iter().find(|(n, _)| n == name)
-            && now != v
-        {
-            changed = true;
-            d.notes.push(format!("{name} {v} -> {now} upgraded"));
+        match after.iter().find(|(n, _)| n == name) {
+            Some((_, now)) if now != v => {
+                changed = true;
+                d.notes.push(format!("{name} {v} -> {now} upgraded"));
+            }
+            Some(_) => {}
+            None => {
+                gone = true;
+                d.notes
+                    .push(format!("{name}: gone from the list after the upgrade"));
+            }
         }
     }
     match failure {
         Some(e) => d.stop(e),
+        None if gone => d.end(Status::Failed),
         None if changed => d.end(Status::Updated),
         None => d.end(Status::Current),
     }
@@ -1392,7 +1405,9 @@ fn cargo_install_args(
                 }
             }
         }
-        Some(other) => return Err(format!("{name} held (source {other})")),
+        Some(other) => {
+            return Err(format!("{name} held (source {})", mask_userinfo(other)));
+        }
     }
     a.extend(options.iter().cloned());
     a.push(name.to_string());
@@ -1459,7 +1474,7 @@ fn cargo(mut d: Draft, env: &Env) -> Row {
         Ok(l) => l,
         Err(e) => return d.stop(e),
     };
-    let mut changed = false;
+    let (mut changed, mut gone) = (false, false);
     let sha = |src: &Option<String>| {
         src.as_deref()
             .and_then(|s| s.split_once('#'))
@@ -1478,13 +1493,16 @@ fn cargo(mut d: Draft, env: &Env) -> Row {
                     .push(format!("{name} {} -> {}", q(sha(src)), q(sha(src_now))));
             }
             Some(_) => {}
-            None => d
-                .notes
-                .push(format!("{name}: gone from the list after the install")),
+            None => {
+                gone = true;
+                d.notes
+                    .push(format!("{name}: gone from the list after the install"));
+            }
         }
     }
     match failure {
         Some(e) => d.stop(e),
+        None if gone => d.end(Status::Failed),
         None if changed => d.end(Status::Updated),
         None => d.end(Status::Current),
     }
@@ -1740,6 +1758,18 @@ fn git_id(url: &str) -> Result<String, String> {
         .map_err(|e| format!("{}: {}", e.code.as_str(), e.detail))
 }
 
+/// `url` without the userinfo of an `https` url. An owner's `url.*.insteadOf` rule can add a
+/// token there; the host and the path, which name the repository, stay.
+fn without_https_userinfo(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://") {
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..host_end].rfind('@') {
+            return format!("https://{}", &rest[at + 1..]);
+        }
+    }
+    url.to_string()
+}
+
 /// The notes for the identities one updater fetches: each note as it is, and one per identity
 /// without a grant, with its `--trust-origin` command.
 fn untrusted(ids: Vec<Result<String, String>>, grants: &Grants) -> Vec<String> {
@@ -1951,7 +1981,8 @@ fn git_with(
     a: &[&str],
     extra: Option<(String, String)>,
 ) -> Result<String, (String, bool)> {
-    let mut all = args(&["-C", &dir.display().to_string()]);
+    let mut all = args(&crate::git::GIT_SETTINGS);
+    all.extend(args(&["-C", &dir.display().to_string()]));
     all.extend(args(a));
     let ceiling: Vec<(String, String)> = dir
         .parent()
@@ -1963,6 +1994,10 @@ fn git_with(
             )
         })
         .into_iter()
+        .chain([(
+            "GIT_ALLOW_PROTOCOL".to_string(),
+            crate::git::REMOTE_PROTOCOLS.to_string(),
+        )])
         .chain(extra)
         .collect();
     let out = call(env.provider, "git", &all, &ceiling, env.timeouts.short)?;
@@ -1990,7 +2025,7 @@ fn fast_forward(
         copy,
         &["config", "--list", "--local", "--show-origin", "-z"],
     )?;
-    if let Some(key) = crate::sync_cmd::refused_config_key(&listing) {
+    if let Some(key) = crate::git::refused_config_key(&listing) {
         return Ok(Err((
             format!(
                 "{noun} {} configures {key}, which git would read during the fetch or the pull; remove it from the copy's own configuration; not pulled",
@@ -2130,15 +2165,16 @@ fn checkouts(mut d: Draft, env: &Env) -> Row {
         // the upstream, and makes no network call.
         let declared = |up: &Upstream| {
             let rewritten = match git(env, &c.path, &["ls-remote", "--get-url", &c.url]) {
-                Ok(u) => git_id(&u),
+                Ok(u) => git_id(&without_https_userinfo(&u)),
                 Err((why, _)) => {
                     return Some(format!(
                         "{}: the declared {} could not be resolved with git ls-remote --get-url: {why}; not pulled",
-                        c.id, c.url
+                        c.id,
+                        mask_userinfo(&c.url)
                     ));
                 }
             };
-            match (git_id(&up.url), rewritten) {
+            match (git_id(&without_https_userinfo(&up.url)), rewritten) {
                 (Ok(a), Ok(b)) if a == b => (!c.owner_declared)
                     .then(|| {
                         untrusted(vec![git_id(&c.url)], env.grants)
@@ -2150,8 +2186,8 @@ fn checkouts(mut d: Draft, env: &Env) -> Row {
                     "{}: {} fetches {}, not the declared {}; not pulled",
                     c.id,
                     c.path.display(),
-                    up.url,
-                    c.url
+                    mask_userinfo(&up.url),
+                    mask_userinfo(&c.url)
                 )),
             }
         };
@@ -2579,7 +2615,7 @@ mod tests {
             fs::write(
                 path,
                 format!(
-                    "#!/bin/sh\nPATH=/usr/bin:/bin\nst={st}\nprintf '%s %s | auto=%s deps=%s analytics=%s sock=%s\\n' {name} \"$*\" \"${{HOMEBREW_NO_AUTO_UPDATE:-unset}}\" \"${{HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK:-unset}}\" \"${{HOMEBREW_NO_ANALYTICS:-unset}}\" \"${{SSH_AUTH_SOCK:-unset}}\" >> {log}\n{body}\n",
+                    "#!/bin/sh\nPATH=/usr/bin:/bin\nst={st}\nwhile [ \"$1\" = -c ]; do shift 2; done\nprintf '%s %s | auto=%s deps=%s analytics=%s sock=%s\\n' {name} \"$*\" \"${{HOMEBREW_NO_AUTO_UPDATE:-unset}}\" \"${{HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK:-unset}}\" \"${{HOMEBREW_NO_ANALYTICS:-unset}}\" \"${{SSH_AUTH_SOCK:-unset}}\" >> {log}\n{body}\n",
                     st = self.root.join("st").display(),
                     log = log.display(),
                 ),
@@ -2690,11 +2726,11 @@ mod tests {
         /// state is under `st/<id>`: `rev`, `rev-after` (copied over `rev` by `merge`),
         /// `porcelain`, `ahead` (the `rev-list` count, 0 when absent), `no-upstream`, and
         /// `fail-<command>` that makes that command exit 2. The upstream is
-        /// `origin`, `refs/heads/main`, at `https://github.com/o/<id>.git`.
+        /// `origin`, `refs/heads/main`, at `https://github.com/o/<id>.git` or the url in `url`.
         fn checkouts_git(&self) {
             self.script(
                 &self.bin.join("git"),
-                "d=$(basename \"$2\")\n[ -f \"$st/$d/fail-$3\" ] && exit 2\ncase \"$3\" in\n  rev-parse) if [ \"$4\" = --abbrev-ref ]; then echo main; elif [ \"$4\" = --verify ]; then cat \"$st/$d/rev-after\"; else cat \"$st/$d/rev\"; fi ;;\n  config) [ \"$4\" = --list ] && exit 0; [ -f \"$st/$d/no-upstream\" ] && exit 1; case \"$5\" in *.remote) echo origin ;; *) echo refs/heads/main ;; esac ;;\n  remote) echo \"https://github.com/o/$d.git\" ;;\n  ls-remote) echo \"$5\" ;;\n  status) cat \"$st/$d/porcelain\" 2>/dev/null || true ;;\n  fetch) exit 0 ;;\n  rev-list) cat \"$st/$d/ahead\" 2>/dev/null || echo 0 ;;\n  merge) cp \"$st/$d/rev-after\" \"$st/$d/rev\" ;;\n  update-ref) exit 0 ;;\n  *) exit 64 ;;\nesac",
+                "d=$(basename \"$2\")\n[ -f \"$st/$d/fail-$3\" ] && exit 2\ncase \"$3\" in\n  rev-parse) if [ \"$4\" = --abbrev-ref ]; then echo main; elif [ \"$4\" = --verify ]; then cat \"$st/$d/rev-after\"; else cat \"$st/$d/rev\"; fi ;;\n  config) [ \"$4\" = --list ] && exit 0; [ -f \"$st/$d/no-upstream\" ] && exit 1; case \"$5\" in *.remote) echo origin ;; *) echo refs/heads/main ;; esac ;;\n  remote) cat \"$st/$d/url\" 2>/dev/null || echo \"https://github.com/o/$d.git\" ;;\n  ls-remote) echo \"$5\" ;;\n  status) cat \"$st/$d/porcelain\" 2>/dev/null || true ;;\n  fetch) exit 0 ;;\n  rev-list) cat \"$st/$d/ahead\" 2>/dev/null || echo 0 ;;\n  merge) cp \"$st/$d/rev-after\" \"$st/$d/rev\" ;;\n  update-ref) exit 0 ;;\n  *) exit 64 ;;\nesac",
             );
         }
 
@@ -2740,6 +2776,36 @@ mod tests {
             format!("git -C {c} update-ref -d {fetched}"),
         ]);
         v
+    }
+
+    #[test]
+    fn checkouts_never_shows_the_token_of_a_remote_url() {
+        let mut t = T::new();
+        t.checkouts_git();
+        let _ = t.checkout("same", "a1b2c3d", "d4e5f6a");
+        let other = t.checkout("other", "a1b2c3d", "d4e5f6a");
+        fs::write(
+            t.root.join("st/same/url"),
+            "https://x-access-token:s3cret@github.com/o/same.git",
+        )
+        .unwrap();
+        fs::write(
+            t.root.join("st/other/url"),
+            "https://x-access-token:s3cret@github.com/o/evil.git",
+        )
+        .unwrap();
+        let r = run(Updater::Checkouts, &t.env());
+        assert!(!format!("{r:?}").contains("s3cret"), "{r:?}");
+        assert_eq!(
+            r.notes,
+            [
+                "same a1b2c3d -> d4e5f6a".to_string(),
+                format!(
+                    "other: {} fetches https://[redacted]@github.com/o/evil.git, not the declared https://github.com/o/other.git; not pulled",
+                    other.display()
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -4299,6 +4365,34 @@ mod tests {
     }
 
     #[test]
+    fn cargo_crate_gone_after_the_install_is_failed() {
+        let t = T::new();
+        t.cargo(CARGO_LIST, &[("sqlx-cli", "")]);
+        let r = run(Updater::Cargo, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_eq!(r.notes, ["sqlx-cli: gone from the list after the install"]);
+    }
+
+    #[test]
+    fn a_failing_cargo_git_install_never_shows_the_token_of_its_url() {
+        let t = T::new();
+        t.cargo(
+            "g v1.0.0 (https://x-access-token:s3cret@github.com/o/g#abc1234):\n    g\n",
+            &[],
+        );
+        fs::write(t.root.join("st/cargo-fail-g"), "").unwrap();
+        let r = run(Updater::Cargo, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert!(!format!("{r:?}").contains("s3cret"), "{r:?}");
+        assert!(
+            r.notes.iter().any(|n| n.starts_with(
+                "cargo install --locked --git https://[redacted]@github.com/o/g g exited 1"
+            )),
+            "{r:?}"
+        );
+    }
+
+    #[test]
     fn cargo_git_crate_with_a_moved_commit_is_updated_without_a_version_change() {
         let t = T::new();
         t.cargo(
@@ -4808,6 +4902,19 @@ mod tests {
             r.notes.contains(&"b 2.0 -> 3.0 upgraded".to_string()),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn uv_tool_gone_after_the_upgrade_is_failed() {
+        let t = T::new();
+        t.uv(
+            &[("a", "directory = \"/x/a\""), ("b", "directory = \"/x/b\"")],
+            UV_LIST,
+            "a v1.0\n- a\n",
+        );
+        let r = run(Updater::Uv, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_eq!(r.notes, ["b: gone from the list after the upgrade"]);
     }
 
     #[test]

@@ -21,7 +21,6 @@ This page lists the adapter registry and records what the configuration adapters
 | `script/v1` | `package` | `packages` | [docs/packages.md](packages.md), "Script declarations" |
 | `duckdb-extension/v1` | `package` | `packages` | [docs/packages.md](packages.md), "DuckDB extensions" |
 | `launchd-agent/v1`, `brew-service/v1`, `omlx-app/v1` | `service` | `services` | [docs/lifecycle.md](lifecycle.md) |
-| `firstmate-native/v1` | `application` | none (always `not_in_scope`) | DESIGN.md. A catalog entry only, with no adapter code ([docs/lifecycle.md](lifecycle.md)). |
 
 ## What exists
 
@@ -360,7 +359,7 @@ Tests: `a_generation_failure_keeps_the_last_good_output_and_blocks_dependents` (
 | `core.git-defaults` (`git-config/v1`) | Rendered and published. |
 | `agents.codex-instructions` (`text-fragments/v1`) | Assembled and published. `.codex/AGENTS.d` does not exist in the example, so the output is the body. |
 | `agents.claude-settings` (`claude-settings/v1`, `merge`) | Merged and published with mode 0600. |
-| `atuin`, `firstmate`, `example-secret` | `not_in_scope` (provisioning and secrets). |
+| `atuin`, `example-secret` | `not_in_scope` (provisioning and secrets). |
 
 The test `the_example_personal_profile_plans_and_applies_unmodified` (`crates/cli/tests/merge.rs`) binds the unmodified profile in an isolated HOME, applies it, checks `.claude/settings.json` (`outputStyle`, `model`, mode 0600) and applies again with nothing to do. The test `the_example_profile_applies_once_the_sensitive_merge_is_left_out` covers a profile without the merge. `work-01` has a link producer in `.codex/AGENTS.d`, which the planner test `a_fragment_producer_precedes_its_consumer_and_modules_are_not_barriers` plans through the assembler. Its contribution of a `${HOME}` handler is covered by a unit test of the shell word rule only. No test applies `work-01`.
 

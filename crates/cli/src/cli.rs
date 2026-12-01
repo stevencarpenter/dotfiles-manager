@@ -431,6 +431,41 @@ mod tests {
     }
 
     #[test]
+    fn the_usage_text_names_every_visible_flag() {
+        let usage = crate::HELP.split("\n\n").nth(1).expect("the usage block");
+        fn walk(c: &Command, path: &str, usage: &str, missing: &mut Vec<String>) {
+            let prefix = format!("  dfm {path}");
+            let mut lines = String::new();
+            let mut inside = false;
+            for l in usage.lines() {
+                if l.starts_with("  dfm ") {
+                    inside = l == prefix || l.starts_with(&format!("{prefix} "));
+                }
+                if inside {
+                    lines.push_str(l);
+                    lines.push('\n');
+                }
+            }
+            for long in c.get_arguments().filter_map(Arg::get_long) {
+                if long != "help" && !lines.contains(&format!("--{long}")) {
+                    missing.push(format!("dfm {path} --{long}"));
+                }
+            }
+            for s in c.get_subcommands() {
+                walk(s, &format!("{path} {}", s.get_name()), usage, missing);
+            }
+        }
+        let mut missing = Vec::new();
+        for c in completion_command().get_subcommands() {
+            walk(c, c.get_name(), usage, &mut missing);
+        }
+        assert!(
+            missing.is_empty(),
+            "missing from the usage text: {missing:?}"
+        );
+    }
+
+    #[test]
     fn usage_errors_keep_the_hand_written_wording() {
         let err = |cmd: &str, args: &[&str]| parse(cmd, args).unwrap_err().detail;
         assert_eq!(

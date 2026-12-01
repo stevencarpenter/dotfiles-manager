@@ -9,10 +9,12 @@ mod apply_cmd;
 mod cli;
 mod controls_fs;
 mod doctor_cmd;
+mod git;
 mod paint;
 mod plan_cmd;
 mod purge_cmd;
 mod read_fs;
+mod sandbox;
 mod self_update_cmd;
 mod source_fs;
 mod state_cmd;
@@ -52,15 +54,19 @@ usage:
                                [--allow-adopt <operation-id>]...
   dfm secrets [--root <dir>] [--preview] [--all] [-y|--yes-plan <digest>] [--allow-adopt <operation-id>]...
   dfm packages [--root <dir>] [--preview] [--all] [-y|--yes-plan <digest>] [--update]
+                               [--allow-adopt <operation-id>]...
   dfm services [--root <dir>] [--preview] [--all] [-y|--yes-plan <digest>] [--allow-disruptive <operation-id>]...
                                [--restart <resource-id>]...
   dfm trial <package> [--id <trial-id>] [--provider homebrew/v1|mise/v1] [--config <path>]...
                                [--preview] [-y|--yes-plan <digest>]
+  dfm trial <tool> --script <url> [--shell sh|bash|zsh] [--arg <value>]... [--env NAME=VALUE]...
+                               [--tty] [--id <trial-id>] [--config <path>]... [--preview]
+                               [-y|--yes-plan <digest>]
   dfm adopt <trial-id> --module <module> [--file <HOME-relative-file>]... [--root <dir>] [--preview] [-y|--yes-plan <digest>]
   dfm purge <trial-id> [--preview] [-y|--yes-plan <digest>]
   dfm sync [--root <dir>] [--preview] [--all] [-y|--yes-plan <digest>] [--allow-disruptive <operation-id>]...
                                [--allow-adopt <operation-id>]... [--restart <resource-id>]...
-                               [--trust-origin <origin>]... [--no-upgrade]
+                               [--trust-origin <origin>]... [--no-upgrade|--strict-upgrade]
   dfm self-update [--source <checkout>] [--commit <sha>]
   dfm self-check --build-controls <staged tree>
   dfm self-check --fixture-dir <dir>
@@ -138,11 +144,14 @@ Use --file <HOME-relative-file> to include a specific file from a pre-existing d
 with gitleaks first. Nothing is committed. See docs/adopt.md.
 
 purge ends a trial that is not adopted (the trial id, or the tool of a trial-<tool> id). It
-uninstalls the package the trial installed (every version) and the Homebrew dependencies that
-install added when no installed formula and no other trial needs them, removes each recorded
-configuration and data path that was absent before the trial (a directory with its tree,
-without following a link), and removes the trial record. A tool or path that existed before the
-trial is kept. With --yes-plan it journals each step and writes a receipt. See docs/purge.md.
+uninstalls the package the trial installed (for mise every version its selector matches, an
+update's included; for Homebrew the rack when it holds one version) and the Homebrew
+dependencies that install added when no installed formula and no other trial needs them, removes
+each recorded configuration and data path that was absent before the trial (a directory with its
+tree, without following a link), and removes the trial record. A tool or path that existed
+before the trial is kept. When a Homebrew rack holds several versions, or a mise version is not
+exact, it changes nothing and exits 3 with the uninstall command. With --yes-plan it journals
+each step and writes a receipt. See docs/purge.md.
 
 services is apply over the service resources only (launchd-agent/v1, brew-service/v1): every other
 resource is listed as not_in_scope. Planning asks each launcher read-only (launchctl print, brew
@@ -178,6 +187,7 @@ and how to fix it. A blocked configuration plan refuses the run. A pin is never 
 Then the updaters the profile declares (updaters = [...], from agents, brew, cargo, checkouts, claude, codex,
 go, lefthook, mise, npm, opencode, rustup, side-channels, skills, uv) run in order, detached, each reported updated, current, held, pending, failed or blocked,
 with one upgrade receipt; a failure warns and the exit stays 0. --no-upgrade skips them.
+--strict-upgrade exits 1 after every updater ends when any of them reports a problem.
 --preview fetches into staging and changes nothing else. See docs/sync.md and docs/upgrade.md.
 
 self-update rebuilds and installs the manager from a local dotfiles-manager checkout: it reads
@@ -558,7 +568,7 @@ fn run_command(
 }
 
 fn write_version(out: &mut dyn Write) -> std::io::Result<()> {
-    let commit = option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown");
+    let commit = dfm_model::state::BUILD_COMMIT;
     let iso = if cfg!(feature = "test-isolation") {
         " test-isolation"
     } else {

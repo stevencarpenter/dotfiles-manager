@@ -26,7 +26,7 @@ check-shipped-toolchain:
 check-commit:
     bash scripts/check_all.sh fixtures scripts rust-style
 
-# Full local validation. The commit hook runs `check-commit`; hosted CI runs each step in its own job.
+# Full local validation.
 check:
     bash scripts/check_all.sh
 

@@ -4,12 +4,12 @@
 //! trial's sandbox, environment rule and tracked-file guard, without a terminal, and only when
 //! the script's identity `script:<url>` has a grant.
 
-use crate::sync_cmd::{Git, guarded_checkouts, tracked_status};
-use crate::trial_cmd::FIXED_ENV;
-use crate::trial_cmd::script::{
+use crate::git::{Git, guarded_checkouts, tracked_status};
+use crate::sandbox::{
     Confined, account_login_shell, download, ended, io_failed, profile, protected, ranked,
     sandbox_exec, script_env, tracked_changes, write_private,
 };
+use crate::trial_cmd::FIXED_ENV;
 use crate::{Ctx, state_cmd};
 use dfm_engine::{Layout, Runner, Store, Sys};
 use dfm_model::digest::sha256_hex;
@@ -167,7 +167,7 @@ pub(crate) struct ScriptCx {
     sys: Sys,
     git: Git,
     root: PathBuf,
-    /// The nested source paths of the lock at `root` (`sync_cmd::nested_paths`).
+    /// The nested source paths of the lock at `root` (`git::nested_paths`).
     nested: Option<Vec<String>>,
     /// The staged copy that `sync` plans as the tree `root` will hold, when there is one: its
     /// git answers whether a path is ignored ([`ScriptCx::overlaps_source`]).
@@ -190,7 +190,7 @@ impl ScriptCx {
             sys: *sys,
             git: Git::new(ctx, sys),
             root: root.to_path_buf(),
-            nested: crate::sync_cmd::nested_paths(root),
+            nested: crate::git::nested_paths(root),
             staged_tree: None,
             staged: None,
         }
@@ -225,7 +225,7 @@ impl ScriptCx {
     }
 
     /// Whether a checkout at `path` would overlap the bound checkout or a nested source
-    /// checkout ([`crate::sync_cmd::overlaps_source`]). Ignored paths are asked of the staged
+    /// checkout ([`crate::git::overlaps_source`]). Ignored paths are asked of the staged
     /// copy when there is one, because that is the tree the run publishes.
     pub(crate) fn overlaps_source(&self, path: &Path) -> bool {
         let mut sources = vec![self.root.clone()];
@@ -237,12 +237,12 @@ impl ScriptCx {
                 .filter(|d| d.join(".git").exists()),
         );
         let live = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
-        crate::sync_cmd::overlaps_source(path, &sources, &|root, rel| {
+        crate::git::overlaps_source(path, &sources, &|root, rel| {
             let dir = match (&self.staged_tree, root.strip_prefix(&live)) {
                 (Some(tree), Ok(inner)) => tree.join(inner),
                 _ => root.to_path_buf(),
             };
-            crate::sync_cmd::git_ignores(&self.git, &dir, rel)
+            crate::git::git_ignores(&self.git, &dir, rel)
         })
     }
 
@@ -399,13 +399,9 @@ pub(crate) fn install(
     let dfm_env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
-    let env = script_env(
-        runner,
-        &dfm_env,
-        false,
-        &install_env(&d)?,
-        account_login_shell,
-    )?;
+    let env = script_env(runner, &dfm_env, false, &install_env(&d)?, |u| {
+        account_login_shell(runner, u)
+    })?;
     let temp = env
         .iter()
         .find_map(|(n, v)| (n == "TMPDIR").then(|| PathBuf::from(v)))

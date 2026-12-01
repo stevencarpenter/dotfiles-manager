@@ -4,7 +4,8 @@ The `adopt` command (DFM-33): promote a trial into a module of the dotfiles repo
 
 | Part | Location |
 | --- | --- |
-| `adopt` command: arguments, candidates, checks, digest, repo writes, takeover, receipt | `crates/cli/src/adopt_cmd.rs` |
+| `adopt` command: arguments, reads, repo writes, takeover, receipt | `crates/cli/src/adopt_cmd.rs` |
+| The decision: candidates, ownership and resume checks, Brewfile line, digest, token and preview, all pure | `crates/cli/src/adopt_cmd/decision.rs` |
 | Secret scan (`gitleaks dir` over a private copy) and the checkout checks (`git status`, same checkout, not ignored) | `crates/cli/src/adopt_cmd.rs` (`scan`, `dirty`, `inside_git_tree`, `check_ignore`) |
 | Resource id, link block, `script/v1` block, append, Brewfile line | `crates/model/src/adopt.rs` |
 | Module manifest lookup | `crates/model/src/resolve/scope.rs` (`module_manifest`) |
@@ -21,7 +22,7 @@ dfm adopt <trial-id> --module <module> [--file <HOME-relative-file>]... [--root 
 
 - `<trial-id>` names a record in `state/trials/`, for example `trial-tuicr`.
 - A script trial (`dfm trial --script`, docs/trial.md) is adopted with a `script/v1` declaration (see "Script trials").
-- Homebrew and mise trials add a native package resource with the recorded package name and a hold policy. The module can install the tool on another machine, including tools with no configuration files.
+- Homebrew and mise trials add a native package resource with the recorded package name and `update_policy = "rolling"`. Builds before the hold retirement require that field, so a machine on an older build can still load the module. The module can install the tool on another machine, including tools with no configuration files.
 - `--module` is required. Adopt never creates a module, never edits the profile and never merges modules.
 - `--root` defaults to the root the binding records, as for `apply`. The machine must be bound.
 - Adopt never commits or pushes. The output ends with the repo paths it changed, for `git diff` and `git status`.
@@ -103,7 +104,7 @@ The owner runs the same command again after a stop (exit 1, 130, 143, or a kille
   - a manifest or Brewfile changed after the stop, a torn append included (fix: revert only what changed after the stop, then run again). A torn manifest append that no longer parses is refused by the resolver first, with `E_MANIFEST_INVALID` and the manifest path;
   - a live link to anything but the recorded repo copy.
 - **The checks of a fresh run.** They run against the composition before the kept manifest append, so the planned resources do not collide with themselves. A kept file is not checked for uncommitted changes or for writability, because it is not written. The walk that refuses a link on the way runs for every repo path, kept ones included, before a kept copy is accepted.
-- **The takeover.** A kept link that the ledger owns is planned `current` and needs no approval. A kept link without an owner (for example after `dfm state recover` closed the engine's `adopt-file` intent) is a planned `adopt`; its id is approved only because the live link equals the recorded one. The engine then records the owner.
+- **The takeover.** A kept link that the ledger owns is planned `current` and needs no approval. Recovery that finds the link of an interrupted `adopt-file` in place records the owner, as the takeover itself does. A kept link without an owner (for example one whose `adopt-file` entry was resolved as failed) is a planned `adopt`; its id is approved only because the live link equals the recorded one. The engine then records the owner.
 - **The superseded intents.** The run that completes the adoption closes the open `trial-adopt` intent of each earlier run of this trial and module (also one that a later `apply` or `state recover` left `unknown`) with `failed` and the reason `superseded by <op_id>`, just before its own `done`. These intents name no output path, so no probe could settle them. The close appends entries only; it claims no path and runs nothing again. An intent for another module, or one whose token cannot be read, stays open, and `state check` and `doctor` report it as `E_OP_INTERRUPTED` until `state resolve <journal-id> --as failed`. For an open or `unknown` `trial-adopt` entry, the `doctor` fix names `dfm adopt <trial> --module <module>` (the module from the token) and `dfm state resolve '<journal-id>' --as failed`, not `apply` or `state recover`, because no path names the entry.
 - **The preview and the digest.** `resume:` names the interrupted op id, and each kept item says `kept from the interrupted run`. The digest covers what is kept, so the approval matches what is left to do.
 - **Concurrent runs.** The second run's preview reads the first run's partial work. Its approval needs the writer lock and is refused with `E_LOCKED` while the first run holds it, before any write.

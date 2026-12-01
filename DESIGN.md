@@ -110,7 +110,6 @@ The manager does not interpolate arbitrary strings. Adapters may support documen
 | `distribution` | `skills/v1` | Expand named entries into exact destination claims; preserve unmanaged skills and enforce source trust. |
 | `secret` | `op-template/v1` | Authenticate only during explicit secret application; never reveal values in plans or receipts. |
 | `package` | `homebrew/v1`, `mise/v1`, `apt/v1` | One owner for a package; installation, update policy, and observed version remain distinct. |
-| `application` | `firstmate-native/v1` | Delegate lifecycle to the native updater and distinguish queued requests from completed updates. |
 
 These identifiers specify contracts and are not an exhaustive first-implementation provider list. The registry of shipped adapters is `crates/cli/src/adapters.rs`; [docs/adapters.md](docs/adapters.md) and the per-feature documents describe each one. The first implementation must cover every managed version source in its supported target profiles, including module Git sources, package/input pins, runtimes, application plugins/extensions, and skills. An unsupported managed source is a coverage failure, not a silent exclusion from `update`.
 
@@ -197,6 +196,8 @@ Only configuration work belongs in a normal config plan. The mutating high-level
 5. Apply in dependency order and verify actual outcomes. Account for every participant as updated, already current, explicitly held, pending, failed, or blocked. A queued native update is not completion. Wait through its supported completion protocol or report pending without claiming full success. Resume from receipts after failure; do not claim a transaction or universal rollback across providers.
 
 **Superseded in part (owner, 2026-10-20).** The default policy is rolling: each participant moves to the newest version its provider resolves, with no soak period and no channel requirement. A hold stays an explicit declaration with a reason. This replaces the "soak policy" in item 3, section 8 and section 9 (DFM-31.C03, [docs/roadmap-review.md](docs/roadmap-review.md)).
+
+**Superseded in part (owner, 2026-11-30).** A package has no declared hold: dfm rolls every package manager, and a package `update_policy` other than `rolling` is refused ([docs/packages.md](docs/packages.md)). A `git-checkout/v1` checkout keeps `hold` and `native-request`.
 
 This extends the existing unified `just update` intent to **all managed sources and modules**, not only a fixed list of package managers. Existing version policies remain deliberate; the CLI cannot report everything updated while omitting a provider or external module.
 
@@ -355,4 +356,4 @@ These are review questions, not implicit permission to modify deployed configura
 
 ### Built
 
-The section 7 table maps each workflow to its shipped command. Built: `bind`, `binding`, `state`, `explain`, `plan`, `doctor` and `status` (files, state, trials, and package and service probes), `apply`, `secrets`, `packages` (with `--update` for rolling mise and uv tools), `services`, `trial`, `adopt`, `purge`, `sync` (configuration scope), `self-update` and `self-check`. `update` is `sync`'s upgrade step (DFM-85), not a command. [README.md](README.md) links the notes for each command.
+The section 7 table maps each workflow to its shipped command. Built: `bind`, `binding`, `state`, `explain`, `plan`, `doctor` and `status` (files, state, trials, and package and service probes), `apply`, `secrets`, `packages` (with `--update` for rolling mise and uv tools), `services`, `trial`, `adopt`, `purge`, `sync` (four scopes, then the declared updaters), `self-update`, `self-check` and `completions`. `update` is `sync`'s upgrade step (DFM-85), not a command. [README.md](README.md) links the notes for each command.

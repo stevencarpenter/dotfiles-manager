@@ -13,38 +13,38 @@
 
 use crate::adapters::package::{self, HOMEBREW, MISE};
 use crate::apply_cmd::{is_digest, label, stale};
+use crate::git::Git;
 use crate::plan_cmd::{Probed, binary_identity, plan_with_outputs};
 use crate::read_fs::read_regular_bounded;
-use crate::sync_cmd::Git;
 use crate::{Ctx, Loaded, cli, load_resolved, paint, require_binding, state_cmd, usage};
 use dfm_engine::{
     Approval as Allowance, Dir, End, ProcRequest, Run, Runner, Store, now_ns, signal,
 };
-use dfm_model::adopt::{
-    BrewKind, ScriptDecl, append, brewfile_has, brewfile_line, link_block, resource_id,
-    script_block,
-};
+use dfm_model::adopt::{BrewKind, ScriptDecl, append, resource_id, script_block};
 use dfm_model::digest::sha256_hex;
 use dfm_model::display::{bounded_visible, visible};
 use dfm_model::plan::{
-    Action, ApprovedFile, Binary, MAX_SOURCE_ENTRIES, MAX_SOURCE_FILE_BYTES,
-    MAX_SOURCE_TOTAL_BYTES, Plan, Scope, Status as PlanStatus, file_fingerprint,
+    Binary, MAX_SOURCE_ENTRIES, MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TOTAL_BYTES, Plan, Scope,
+    Status as PlanStatus, file_fingerprint,
 };
-use dfm_model::resolve::{Entry, SourceSet, is_git_name, module_manifest, resolve};
+use dfm_model::resolve::{Entry, SourceSet, module_manifest, resolve};
 use dfm_model::state::{
-    Approval, BaselinePath, BinaryId, Class, DisruptiveApproval, Fingerprint, JournalEntry,
-    MAX_BYTES, OperationRecord, Phase, ProfileRef, Receipt, Recovery, RunResult, SCHEMA, Stamp,
-    Status, TrialAdopted, TrialRecord, count_statuses, rfc3339, unfinished, unresolved, valid_id,
+    BaselinePath, Class, DisruptiveApproval, Fingerprint, JournalEntry, MAX_BYTES, OperationRecord,
+    Phase, Receipt, Recovery, RunResult, SCHEMA, Stamp, Status, TrialAdopted, TrialRecord,
+    count_statuses, rfc3339, unfinished, unresolved, valid_id,
 };
 use dfm_model::{Code, Exit, Refusal, fold};
 use dfm_platform_macos::{O_NOFOLLOW, O_NONBLOCK};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+mod decision;
+
+use decision::{Candidate, Decision, Declaration, Edit, Prior, PriorEdit};
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest wait for the lock on `adopt-scan/`, which a scan holds for milliseconds.
@@ -539,47 +539,6 @@ fn conflict(detail: impl Into<String>) -> Refusal {
     Refusal::new(Code::Conflict, detail)
 }
 
-/// One live file the trial created or changed, as adopt read it once.
-#[derive(Clone)]
-struct Candidate {
-    /// The absolute live path.
-    live: String,
-    /// The path relative to HOME: the link target.
-    rel: String,
-    bytes: Vec<u8>,
-    mode: u32,
-    sha256: String,
-    /// The repo copy, relative to the root.
-    repo: String,
-    /// The link source, relative to the module manifest.
-    source: String,
-    id: String,
-    /// The baseline entry was a directory that existed before the trial.
-    preexisting_dir: bool,
-    /// An interrupted run of this adoption already wrote the repo copy.
-    copied: bool,
-    /// The live path already is the planned link to the repo copy; `bytes` were read from it.
-    linked: bool,
-}
-
-impl Candidate {
-    fn approved(&self) -> ApprovedFile {
-        ApprovedFile {
-            fingerprint: file_fingerprint(&self.bytes),
-            content_id: format!("sha256:{}", self.sha256),
-        }
-    }
-}
-
-/// The `script/v1` declaration of a script trial (docs/adopt.md, "Script trials").
-struct Declaration {
-    id: String,
-    /// The resource block appended to the manifest.
-    block: String,
-    adapter: String,
-    detail: String,
-}
-
 /// The declaration that lets a second machine install the trial tool.
 fn declaration(
     t: &TrialRecord,
@@ -646,33 +605,6 @@ fn declaration(
             visible(&binary)
         ),
     }))
-}
-
-/// A repo file adopt appends to: its path relative to the root, the hash of its bytes before the
-/// append, and the text it appends (empty: none). `done`: an interrupted run already appended it.
-struct Edit {
-    path: String,
-    pre: String,
-    post: String,
-    addition: String,
-    done: bool,
-}
-
-/// An appended file as the `trial-adopt` token records it.
-struct PriorEdit {
-    path: String,
-    pre: String,
-    post: String,
-}
-
-/// The token of the latest `trial-adopt` intent of this trial and module, in any phase: what an
-/// interrupted run planned, so this run can recognise that run's work by content.
-struct Prior {
-    op_id: String,
-    manifest: PriorEdit,
-    brewfile: Option<PriorEdit>,
-    /// `(target, repo path)` to the SHA-256 of the copy.
-    files: BTreeMap<(String, String), String>,
 }
 
 /// The latest `trial-adopt` intent of `trial` into `module`. An intent from before the trial
@@ -774,200 +706,6 @@ fn close_superseded(
         })?;
     }
     Ok(())
-}
-
-/// `current` without the interrupted run's append: `Some` only when `current` hashes to the
-/// recorded `post` and is exactly bytes hashing to the recorded `pre` plus `addition`, as
-/// `append` writes it (with the newline it adds to a file that lacks one).
-fn prior_base<'a>(current: &'a [u8], addition: &str, prior: &PriorEdit) -> Option<&'a [u8]> {
-    if addition.is_empty() || sha256_hex(current) != prior.post {
-        return None;
-    }
-    let base = current.strip_suffix(addition.as_bytes())?;
-    [base, base.strip_suffix(b"\n").unwrap_or(base)]
-        .into_iter()
-        .find(|b| sha256_hex(b) == prior.pre && append(b, addition) == current)
-}
-
-/// The refusal for a repo file that is neither as the interrupted run found it nor that plus
-/// its planned append.
-fn not_prior(path: &str, op_id: &str) -> Refusal {
-    conflict(format!(
-        "{path} is neither as the interrupted adopt {op_id} found it nor that plus its full planned append; nothing was changed. Fix: revert only what changed in it after the stop (a partial append at its end is such a change), then run adopt again"
-    ))
-}
-
-/// What the preview shows and the digest covers.
-struct Decision {
-    /// The canonical root. Not in the digest: the paths below are relative to it.
-    root: PathBuf,
-    trial_id: String,
-    /// SHA-256 of the trial record's canonical JSON: a changed record makes the approval stale.
-    record: String,
-    module: String,
-    profile: String,
-    manifest: Edit,
-    /// The Brewfile adopt edits; `None` when the trial has no `homebrew/v1` package.
-    brewfile: Option<Edit>,
-    /// Why no Brewfile line is written, for the preview.
-    brew_note: Option<String>,
-    candidates: Vec<Candidate>,
-    declaration: Option<Declaration>,
-    unknown: Vec<String>,
-    binary: Binary,
-    stamp: Stamp,
-    /// The op id of the interrupted run whose work this run completes.
-    resume: Option<String>,
-}
-
-impl Decision {
-    fn digest(&self) -> Result<String, Refusal> {
-        let files: Vec<_> = self
-            .candidates
-            .iter()
-            .map(|c| {
-                json!({"path": c.live, "size": c.bytes.len(), "mode": c.mode, "sha256": c.sha256,
-                    "repo": c.repo, "id": c.id, "copied": c.copied, "linked": c.linked})
-            })
-            .collect();
-        let doc = json!({
-            "trial_id": self.trial_id,
-            "record": self.record,
-            "module": self.module,
-            "profile": self.profile,
-            "manifest": {"path": self.manifest.path, "sha256": self.manifest.pre,
-                "done": self.manifest.done},
-            "brewfile": self.brewfile.as_ref()
-                .map(|b| json!({"path": b.path, "sha256": b.pre, "done": b.done})),
-            "resume": self.resume,
-            "brew_line": self.brewfile.as_ref().map(|b| &b.addition),
-            "candidates": files,
-            "declaration": self.declaration.as_ref().map(|d| &d.block),
-            "binary": {"version": self.binary.version, "sha256": self.binary.sha256},
-            "binding": {
-                "profile": self.stamp.profile,
-                "machine_id": self.stamp.machine_id,
-                "binding_digest": self.stamp.binding_digest,
-            },
-        });
-        serde_json::to_vec(&doc)
-            .map(|b| sha256_hex(&b))
-            .map_err(|e| Refusal::new(Code::IoFailed, format!("cannot digest the adoption: {e}")))
-    }
-
-    /// What a later run needs to recognise this run's partial work by content: the module, the
-    /// repo paths with the hash each copy holds, and each appended file with its hash before
-    /// and after the append. It is the intent entry's `token`.
-    fn token(&self) -> Result<String, Refusal> {
-        let edit = |e: &Edit| json!({"path": e.path, "pre": e.pre, "post": e.post});
-        let files: Vec<_> = self
-            .candidates
-            .iter()
-            .map(|c| json!({"target": c.rel, "repo": c.repo, "sha256": c.sha256}))
-            .collect();
-        let doc = json!({
-            "module": self.module,
-            "manifest": edit(&self.manifest),
-            "brewfile": self.brewfile.as_ref().filter(|b| !b.addition.is_empty()).map(edit),
-            "files": files,
-        });
-        let t = serde_json::to_string(&doc).map_err(|e| {
-            Refusal::new(Code::IoFailed, format!("cannot record the adoption: {e}"))
-        })?;
-        if t.len() > MAX_TOKEN {
-            return Err(Refusal::new(
-                Code::LimitExceeded,
-                format!(
-                    "the adoption record is {} bytes, over the journal's {MAX_TOKEN}; nothing was changed. Fix: shorten the candidate paths",
-                    t.len()
-                ),
-            ));
-        }
-        Ok(t)
-    }
-
-    fn print(&self, out: &mut dyn Write, digest: &str) -> std::io::Result<()> {
-        let kept = |done: bool| {
-            if done {
-                " (kept from the interrupted run)"
-            } else {
-                ""
-            }
-        };
-        writeln!(out, "adopt: {} module={}", self.trial_id, self.module)?;
-        if let Some(op) = &self.resume {
-            writeln!(
-                out,
-                "resume: {op} was interrupted; its own work below is kept, the rest runs now"
-            )?;
-        }
-        writeln!(
-            out,
-            "manifest: {} (+{} fs-link/v1 resources{}, appended){}",
-            visible(&self.manifest.path),
-            self.candidates.len(),
-            self.declaration
-                .as_ref()
-                .map(|d| format!(", +1 {} declaration", d.adapter))
-                .unwrap_or_default(),
-            kept(self.manifest.done)
-        )?;
-        if let Some(d) = &self.declaration {
-            writeln!(
-                out,
-                "declaration: {} adapter={} {}",
-                d.id, d.adapter, d.detail
-            )?;
-        }
-        for c in &self.candidates {
-            let mut note = String::new();
-            if c.preexisting_dir {
-                note.push_str(" (pre-existing directory)");
-            }
-            if c.linked {
-                note.push_str(" (link kept from the interrupted run)");
-            } else if c.copied {
-                note.push_str(" (repo copy kept from the interrupted run)");
-            }
-            writeln!(
-                out,
-                "candidate: {} -> {} id={}{note}",
-                visible(&c.live),
-                visible(&c.repo),
-                c.id
-            )?;
-        }
-        match (&self.brewfile, &self.brew_note) {
-            (Some(b), _) if !b.addition.is_empty() => writeln!(
-                out,
-                "brewfile: {} += {}{}",
-                visible(&b.path),
-                visible(b.addition.trim_end()),
-                kept(b.done)
-            )?,
-            (_, Some(n)) => writeln!(out, "brewfile: none ({n})")?,
-            _ => writeln!(out, "brewfile: none")?,
-        }
-        if self.candidates.is_empty() {
-            writeln!(
-                out,
-                "takeover: none (no configuration file); nothing is committed"
-            )?;
-        } else {
-            writeln!(
-                out,
-                "takeover: each live file becomes a link to its repo copy; nothing is committed"
-            )?;
-        }
-        if !self.unknown.is_empty() {
-            writeln!(
-                out,
-                "unknown: {} (not adopted; review them by hand)",
-                visible(&self.unknown.join(" "))
-            )?;
-        }
-        writeln!(out, "plan digest: {digest}")
-    }
 }
 
 /// The trial record `trial_id`, read under whatever lock `store` holds. Missing, unreadable and
@@ -1437,32 +1175,10 @@ fn decide(
     // The candidates, each read once.
     let module_dir = dir_of(&manifest);
     let declaration = declaration(&trial, &home, runner)?;
-    let mut candidates: Vec<Candidate> = Vec::new();
-    for (path, bytes, mode, preexisting_dir, linked) in
-        live_candidates(&trial, &home, &linked, &args.files, uid)?
-    {
-        let rel = rel_text(&path, &home)
-            .ok_or_else(|| conflict(format!("{} is outside HOME", path.display())))?;
-        let source = format!("home/{rel}");
-        let repo = if module_dir.is_empty() {
-            source.clone()
-        } else {
-            format!("{module_dir}/{source}")
-        };
-        candidates.push(Candidate {
-            live: path.display().to_string(),
-            id: resource_id(&rel),
-            sha256: sha256_hex(&bytes),
-            rel,
-            bytes,
-            mode,
-            repo,
-            source,
-            preexisting_dir,
-            copied: false,
-            linked,
-        });
-    }
+    let mut candidates = live_candidates(&trial, &home, &linked, &args.files, uid)?
+        .into_iter()
+        .map(|f| decision::candidate(&home, module_dir, f))
+        .collect::<Result<Vec<_>, _>>()?;
     // A known installation can be adopted without any configuration.
     if candidates.is_empty() && declaration.is_none() {
         return Err(conflict(format!(
@@ -1470,33 +1186,13 @@ fn decide(
             args.trial
         )));
     }
-    // The source loader refuses these in the checkout. The edited composition below holds the
-    // bytes in memory and would not, so the adoption would break every later `plan` and `sync`.
     for c in &candidates {
-        if u64::try_from(c.bytes.len()).unwrap_or(u64::MAX) > MAX_SOURCE_FILE_BYTES {
-            return Err(Refusal::new(
-                Code::LimitExceeded,
-                format!(
-                    "{} is larger than {MAX_SOURCE_FILE_BYTES} bytes, the limit for a source file, so its repo copy {} would not load; nothing was changed. Fix: keep the file out of the module",
-                    c.live, c.repo
-                ),
-            ));
-        }
-        if c.repo.split('/').any(is_git_name) {
-            return Err(Refusal::new(
-                Code::SourceUntrusted,
-                format!(
-                    "{} would be copied to {}, under a nested .git, which the source loader refuses (submodules and gitlinks); nothing was changed. Fix: keep the file out of the module",
-                    c.live, c.repo
-                ),
-            ));
-        }
+        decision::loadable(c)?;
     }
 
     case_aliases(&loaded.sources, &candidates)?;
 
-    // A repo path that exists is refused, unless it is the interrupted run's copy: it holds the
-    // bytes that run recorded, and those are still the candidate's bytes.
+    // A repo path that exists is refused, unless it is the interrupted run's copy.
     // The walk refuses a link anywhere on the way, so a kept copy (or the copy a kept link was
     // read through) is never accepted when it is reached through a directory swapped for a link.
     for c in &mut candidates {
@@ -1520,64 +1216,18 @@ fn decide(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             _ => {}
         }
-        let (Some(p), Some(sha)) = (
-            prior.as_ref(),
-            prior
-                .as_ref()
-                .and_then(|p| p.files.get(&(c.rel.clone(), c.repo.clone()))),
-        ) else {
-            return Err(conflict(format!(
-                "{} already exists in the root; adopt never overwrites a repo file",
-                c.repo
-            )));
-        };
-        let copy_ok = read_candidate(&full).is_ok_and(|(b, _)| sha256_hex(&b) == *sha);
-        let why = if c.linked && *sha != c.sha256 {
-            Some(format!(
-                "the repo copy {} changed after the takeover (a write through the link {}); nothing was changed. Fix: review the change; commit it or revert it in the copy, then run adopt again",
-                c.repo, c.live
-            ))
-        } else if !copy_ok {
-            Some(format!(
-                "{} is not the copy the interrupted adopt {} wrote (changed, or cut short by the stop); nothing was changed. Fix: compare it with {}; if it is a partial copy, remove it, then run adopt again",
-                c.repo, p.op_id, c.live
-            ))
-        } else if *sha != c.sha256 {
-            Some(format!(
-                "{} changed after the interrupted adopt {} copied it to {}; nothing was changed. Fix: restore the live file to the copied bytes, or remove the copy to adopt the new bytes, then run adopt again",
-                c.live, p.op_id, c.repo
-            ))
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            return Err(conflict(why));
-        }
+        decision::kept_copy(c, prior.as_ref(), || {
+            read_candidate(&full).ok().map(|(b, _)| sha256_hex(&b))
+        })?;
         c.copied = true;
     }
 
     // The manifest: as found, or as the interrupted run left it after its append. In that case
     // the checks below run against the composition before the append.
-    let mut blocks: String = candidates
-        .iter()
-        .map(|c| link_block(&c.id, &c.rel, &c.source))
-        .collect();
-    if let Some(d) = &declaration {
-        if d.adapter == crate::adapters::script::ADAPTER {
-            blocks.push_str(&d.block);
-        } else {
-            blocks.insert_str(0, &d.block);
-        }
-    }
-    let mut manifest_base: &[u8] = manifest_bytes;
-    let mut manifest_done = false;
-    if let Some(p) = prior.as_ref().filter(|p| p.manifest.path == manifest)
-        && sha256_hex(manifest_bytes) != p.manifest.pre
-    {
-        manifest_base = prior_base(manifest_bytes, &blocks, &p.manifest)
-            .ok_or_else(|| not_prior(&manifest, &p.op_id))?;
-        manifest_done = true;
-    }
+    let blocks = decision::manifest_blocks(&candidates, declaration.as_ref());
+    let appended = decision::appended_before(&manifest, manifest_bytes, &blocks, prior.as_ref())?;
+    let manifest_done = appended.is_some();
+    let manifest_base = appended.unwrap_or(manifest_bytes);
     let base_resolved;
     let resolved_now = if manifest_done {
         let mut s = loaded.sources.clone();
@@ -1589,88 +1239,15 @@ fn decide(
     };
 
     // Ownership and collisions.
-    let mut ids: BTreeMap<&str, &str> = BTreeMap::new();
-    if let Some(p) = &trial.package
-        && let Some(r) = resolved_now.resources.values().find(|r| {
-            r.adapter == p.adapter
-                && r.value.get("name").and_then(|n| n.as_str()) == Some(p.name.as_str())
-        })
-    {
-        return Err(conflict(format!(
-            "{} is already declared by {}; adopt cannot add a second owner",
-            visible(&p.name),
-            r.id
-        )));
-    }
-    if let Some(d) = &declaration {
-        ids.insert(&d.id, "the package declaration");
-        if let Some(r) = resolved_now
-            .resources
-            .values()
-            .find(|r| r.id.strip_prefix(&format!("{}.", r.module)) == Some(d.id.as_str()))
-        {
-            return Err(conflict(format!(
-                "the resource id {} of the {} declaration already exists in module {}; nothing was changed",
-                d.id, d.adapter, r.module
-            )));
-        }
-    }
-    for c in &candidates {
-        if let Some(other) = ids.insert(&c.id, &c.rel) {
-            return Err(conflict(format!(
-                "{other} and {} both give the resource id {}; nothing was changed. Fix: rename one of them",
-                c.rel, c.id
-            )));
-        }
-        for r in resolved_now.resources.values() {
-            let dirs = r.dir_claims.iter().map(|d| &d.dir);
-            if r.claims.iter().chain(dirs).any(|p| overlaps(p, &c.rel)) {
-                return Err(conflict(format!(
-                    "{} is already claimed by resource {} in module {}; adopt never overrides another resource",
-                    c.rel, r.id, r.module
-                )));
-            }
-            // A resolved id is `<module>.<id>`; an id may not repeat in any module.
-            if r.id.strip_prefix(&format!("{}.", r.module)) == Some(c.id.as_str()) {
-                return Err(conflict(format!(
-                    "the resource id {} already exists in module {}",
-                    c.id, r.module
-                )));
-            }
-        }
-    }
-    // A ledger entry at the target, or above or below it, is another owner, even when no module
-    // declares its resource now (an orphan). Only a kept link of the interrupted run may already
-    // be recorded, and only for its own new resource.
-    let ledger = store.read_ledger_lenient()?;
-    for c in &candidates {
-        let own = format!("{module}.{}", c.id);
-        let owner = ledger.resources.iter().find(|r| {
-            !(c.linked && r.resource == own)
-                && r.owned_outputs.iter().any(|o| overlaps(&o.path, &c.live))
-        });
-        if let Some(r) = owner {
-            return Err(conflict(format!(
-                "{} is recorded in the ledger for resource {}; adopt never takes over an output the manager records, and nothing was changed",
-                c.live, r.resource
-            )));
-        }
-    }
-    for (_, t) in store.load().trials {
-        let Ok(t) = t else { continue };
-        if !t.is_active() || t.trial_id == args.trial {
-            continue;
-        }
-        if let Some(c) = candidates
-            .iter()
-            .find(|c| t.owned_outputs.iter().any(|o| overlaps(o, &c.live)))
-        {
-            return Err(conflict(format!(
-                "{} is claimed by the active trial {}",
-                c.live, t.trial_id
-            )));
-        }
-    }
+    decision::unclaimed(
+        trial.package.as_ref(),
+        declaration.as_ref(),
+        &candidates,
+        resolved_now,
+    )?;
+    decision::unrecorded(&store.read_ledger_lenient()?, module, &candidates)?;
+    let trials = store.load().trials.into_iter().filter_map(|(_, t)| t.ok());
+    decision::unclaimed_by_trials(trials, &args.trial, &candidates)?;
 
     // The Brewfile, only for a homebrew/v1 trial.
     let (mut brewfile, mut brew_note) = (None, None);
@@ -1736,13 +1313,7 @@ fn decide(
         None => brew_note = Some("the trial recorded no provider package".into()),
     }
 
-    // The Brewfile line: the package as a formula, or as a cask when brew holds it as one. A
-    // line of that kind for any spelling of the same package counts as present, unless the interrupted run
-    // appended it: then the file must be its recorded bytes plus that line.
     if let (Some(b), Some(p)) = (brewfile.as_mut(), &trial.package) {
-        let (name, spellings) = package::brewfile_names(&p.name);
-        // The probe runs only when the kind decides something: the line to write, or which of
-        // two kinds an existing line must be.
         let kind = || -> Result<BrewKind, Refusal> {
             Ok(if package::brew_is_cask(runner, &p.name)? {
                 BrewKind::Cask
@@ -1750,66 +1321,14 @@ fn decide(
                 BrewKind::Formula
             })
         };
-        let resumed = prior.as_ref().and_then(|r| {
-            r.brewfile
-                .as_ref()
-                .filter(|e| e.path == b.path && e.pre != b.pre)
-                .map(|e| (e, &r.op_id))
-        });
-        if let Some((e, op_id)) = resumed {
-            let line = brewfile_line(kind()?, &name);
-            brew_bytes = prior_base(&brew_bytes, &line, e)
-                .ok_or_else(|| not_prior(&b.path, op_id))?
-                .to_vec();
-            b.pre.clone_from(&e.pre);
-            b.addition = line;
-            b.done = true;
-        } else {
-            let text = String::from_utf8_lossy(&brew_bytes);
-            let listed = |k| spellings.iter().any(|n| brewfile_has(&text, k, n));
-            let listed_as = match (listed(BrewKind::Formula), listed(BrewKind::Cask)) {
-                (false, false) => None,
-                (true, false) => Some(Some(BrewKind::Formula)),
-                (false, true) => Some(Some(BrewKind::Cask)),
-                // Both kinds are listed: whichever brew holds is there, so no probe runs.
-                (true, true) => Some(None),
-            };
-            match listed_as {
-                None => b.addition = brewfile_line(kind()?, &name),
-                Some(None) => brew_note = Some(format!("{} already lists {name}", b.path)),
-                Some(Some(have)) => match kind() {
-                    Ok(k) if k != have => b.addition = brewfile_line(k, &name),
-                    Ok(_) => brew_note = Some(format!("{} already lists {name}", b.path)),
-                    // A stop still ends the run. Any other probe failure leaves the line the
-                    // owner wrote: adopt only skips its own append.
-                    Err(r) if matches!(r.code, Code::Interrupted | Code::Terminated) => {
-                        return Err(r);
-                    }
-                    Err(_) => {
-                        brew_note = Some(format!(
-                            "{} already lists {name}; brew could not say whether it is a formula or a cask",
-                            b.path
-                        ));
-                    }
-                },
-            }
+        if let Some(note) = decision::brew_line(b, &mut brew_bytes, &p.name, prior.as_ref(), kind)?
+        {
+            brew_note = Some(note);
         }
-        b.post = sha256_hex(&append(&brew_bytes, &b.addition));
     }
 
-    // The checkout: clean edits, writable paths, no link on the way. A file the interrupted run
-    // already wrote is not written again, so it is not checked for changes or for writability;
-    // the walk for links still covers it.
-    let mut edited: Vec<&str> = Vec::new();
-    if !manifest_done {
-        edited.push(&manifest);
-    }
-    edited.extend(
-        brewfile
-            .as_ref()
-            .filter(|b| !b.done)
-            .map(|b| b.path.as_str()),
-    );
+    // The checkout: clean edits, writable paths, no link on the way.
+    let (edited, kept_edits) = decision::edits(&manifest, manifest_done, brewfile.as_ref());
     let dirty_paths = dirty(git, &root, &edited)?;
     if !dirty_paths.is_empty() {
         return Err(conflict(format!(
@@ -1825,34 +1344,12 @@ fn decide(
     ) {
         check_path(&root, rel, uid, true)?;
     }
-    let kept_edits = [
-        manifest_done.then_some(manifest.as_str()),
-        brewfile
-            .as_ref()
-            .filter(|b| b.done)
-            .map(|b| b.path.as_str()),
-    ];
-    for rel in kept_edits.into_iter().flatten() {
+    for rel in kept_edits {
         check_path(&root, rel, uid, false)?;
     }
 
     if scan_now {
-        // The script arguments can contain secrets, so scan its declaration too.
-        let files: Vec<(String, Vec<u8>)> = candidates
-            .iter()
-            .map(|c| (c.live.clone(), c.bytes.clone()))
-            .chain(
-                declaration
-                    .as_ref()
-                    .filter(|d| d.adapter == crate::adapters::script::ADAPTER)
-                    .map(|d| {
-                        (
-                            format!("the script/v1 declaration {}", d.id),
-                            d.block.clone().into_bytes(),
-                        )
-                    }),
-            )
-            .collect();
+        let files = decision::scanned(&candidates, declaration.as_ref());
         let hits = scan(runner, &ctx.platform.cache_dir().join("adopt-scan"), &files)?;
         if !hits.is_empty() {
             return Err(conflict(format!(
@@ -1880,34 +1377,13 @@ fn decide(
             format!("the composition with the adopted resources does not resolve: {}; nothing was changed", r.detail),
         )
     })?;
-    for c in &candidates {
-        let ok = resolved.resources.values().any(|r| {
-            r.id == format!("{module}.{}", c.id)
-                && r.module == module
-                && r.declared_in == manifest
-                && r.target.as_deref() == Some(c.rel.as_str())
-        });
-        if !ok {
-            return Err(conflict(format!(
-                "the resource {} does not resolve from {manifest} in module {module}",
-                c.id
-            )));
-        }
-    }
-    if let Some(d) = &declaration {
-        let ok = resolved.resources.values().any(|r| {
-            r.id == format!("{module}.{}", d.id)
-                && r.module == module
-                && r.declared_in == manifest
-                && r.adapter == d.adapter
-        });
-        if !ok {
-            return Err(conflict(format!(
-                "the {} declaration {} does not resolve from {manifest} in module {module}",
-                d.adapter, d.id
-            )));
-        }
-    }
+    decision::resolves(
+        &resolved,
+        module,
+        &manifest,
+        &candidates,
+        declaration.as_ref(),
+    )?;
     let edited_loaded = Loaded {
         binding: loaded.binding.clone(),
         root: root.clone(),
@@ -1944,10 +1420,8 @@ fn decide(
 }
 
 /// The configuration plan of `loaded` with the candidates approved for takeover, cut to the
-/// operations of the new resources. Each must be a planned `adopt-file` with nothing to run
-/// first, and no blocker may name one; the rest of the composition is not touched. A candidate
-/// whose live path already is its link (an interrupted run) is `current`, or a planned `adopt`
-/// that records the owner when recovery closed the engine's intent without one.
+/// operations of the new resources ([`decision::takeover`]). The rest of the composition is not
+/// touched.
 fn takeover_plan(
     ctx: &Ctx,
     loaded: &Loaded,
@@ -1962,42 +1436,8 @@ fn takeover_plan(
         adopt_files,
         ..Probed::default()
     };
-    let (mut plan, _) = plan_with_outputs(ctx, loaded, Scope::Config, probed)?;
-    let gid = |c: &Candidate| format!("{module}.{}", c.id);
-    let ids: BTreeSet<String> = candidates.iter().map(gid).collect();
-    plan.blockers.retain(|b| ids.contains(b.resource.as_str()));
-    if let Some(b) = plan.blockers.first() {
-        return Err(b.refusal());
-    }
-    plan.operations
-        .retain(|o| ids.contains(o.resource.as_str()));
-    for c in candidates {
-        let ok = plan
-            .operations
-            .iter()
-            .filter(|o| o.resource == gid(c))
-            .all(|o| {
-                o.after.is_empty()
-                    && match (o.action, o.status) {
-                        (Action::AdoptFile, PlanStatus::Planned) => !c.linked,
-                        (Action::Adopt, PlanStatus::Planned)
-                        | (Action::None, PlanStatus::Current) => c.linked,
-                        _ => false,
-                    }
-            });
-        let n = plan
-            .operations
-            .iter()
-            .filter(|o| o.resource == gid(c))
-            .count();
-        if !ok || n != 1 {
-            return Err(conflict(format!(
-                "the plan does not replace {} with its link as one approved takeover; nothing more was changed",
-                c.live
-            )));
-        }
-    }
-    Ok(plan)
+    let (plan, _) = plan_with_outputs(ctx, loaded, Scope::Config, probed)?;
+    decision::takeover(plan, module, candidates)
 }
 
 /// Creates the repo copy `rel` below `root` exclusively, with `mode`, creating missing parent
@@ -2324,29 +1764,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
         upgrade: None,
     });
     let receipt = Receipt {
-        schema: SCHEMA,
-        op_id: op_id.clone(),
-        command: "adopt".into(),
-        update: false,
-        started_at: rfc3339(started),
         finished_at: rfc3339(finished),
-        binary: BinaryId {
-            version: binary.version,
-            commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
-            sha256: binary.sha256,
-        },
-        profile: ProfileRef {
-            id: stamp.profile,
-            binding_digest: stamp.binding_digest,
-        },
-        machine_id: stamp.machine_id,
-        plan_digest: Some(digest.clone()),
-        approval: Some(Approval {
-            kind: "yes_plan".into(),
-            plan_digest: digest,
-            at: rfc3339(started),
-        }),
-        sources: vec![],
         approvals,
         result: RunResult {
             outcome: exit.name().into(),
@@ -2354,6 +1772,8 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             counts: count_statuses(&ops),
         },
         operations: ops,
+        ..Receipt::begin(op_id.clone(), "adopt", started, &binary, &stamp)
+            .approved("yes_plan", &digest)
     };
     let receipt_name = store.write_receipt(&receipt);
     for o in &receipt.operations {
@@ -2533,115 +1953,6 @@ mod tests {
             vec!["t", "--module", "m", "--force"],
         ] {
             assert_eq!(a(&bad).unwrap_err().code, Code::Usage, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn the_digest_covers_the_files_the_edits_the_binary_and_the_binding() {
-        let edit = |pre: &str| Edit {
-            path: "m/module.toml".into(),
-            pre: pre.into(),
-            post: "p".into(),
-            addition: "a".into(),
-            done: false,
-        };
-        let cand = |sha: &str, mode: u32| Candidate {
-            live: "/h/.config/t/c".into(),
-            rel: ".config/t/c".into(),
-            bytes: b"x".to_vec(),
-            mode,
-            sha256: sha.into(),
-            repo: "m/home/.config/t/c".into(),
-            source: "home/.config/t/c".into(),
-            id: "config-t-c".into(),
-            preexisting_dir: false,
-            copied: false,
-            linked: false,
-        };
-        let decision =
-            |pre: &str, brew: Option<&str>, sha: &str, mode: u32, machine: &str, record: &str| {
-                Decision {
-                    root: PathBuf::from("/r"),
-                    trial_id: "trial-t".into(),
-                    record: record.into(),
-                    module: "core".into(),
-                    profile: "p.toml".into(),
-                    manifest: edit(pre),
-                    brewfile: brew.map(|line| Edit {
-                        path: "Brewfile".into(),
-                        pre: "b".into(),
-                        post: "b2".into(),
-                        addition: line.into(),
-                        done: false,
-                    }),
-                    brew_note: None,
-                    candidates: vec![cand(sha, mode)],
-                    declaration: None,
-                    unknown: vec![],
-                    binary: Binary {
-                        version: "0".into(),
-                        sha256: "s".into(),
-                    },
-                    stamp: Stamp {
-                        profile: "p".into(),
-                        machine_id: machine.into(),
-                        binding_digest: "d".into(),
-                    },
-                    resume: None,
-                }
-            };
-        let dr =
-            |pre: &str, brew: Option<&str>, sha: &str, mode: u32, machine: &str, record: &str| {
-                decision(pre, brew, sha, mode, machine, record)
-                    .digest()
-                    .unwrap()
-            };
-        let d = |pre: &str, brew: Option<&str>, sha: &str, mode: u32, machine: &str| {
-            dr(pre, brew, sha, mode, machine, "t1")
-        };
-        let base = d("m1", Some("brew \"t\"\n"), "c1", 0o644, "m");
-        assert_eq!(base, d("m1", Some("brew \"t\"\n"), "c1", 0o644, "m"));
-        assert_ne!(base, d("m2", Some("brew \"t\"\n"), "c1", 0o644, "m"));
-        assert_ne!(base, d("m1", Some("cask \"t\"\n"), "c1", 0o644, "m"));
-        assert_ne!(base, d("m1", None, "c1", 0o644, "m"));
-        assert_ne!(base, d("m1", Some("brew \"t\"\n"), "c2", 0o644, "m"));
-        assert_ne!(base, d("m1", Some("brew \"t\"\n"), "c1", 0o600, "m"));
-        assert_ne!(base, d("m1", Some("brew \"t\"\n"), "c1", 0o644, "n"));
-        // A changed trial record changes the digest.
-        assert_ne!(base, dr("m1", Some("brew \"t\"\n"), "c1", 0o644, "m", "t2"));
-        // What an interrupted run left, and which run it was, change the digest.
-        let changed = |f: &dyn Fn(&mut Decision)| {
-            let mut x = decision("m1", Some("brew \"t\"\n"), "c1", 0o644, "m", "t1");
-            f(&mut x);
-            x.digest().unwrap()
-        };
-        assert_eq!(base, changed(&|_| {}));
-        assert_ne!(base, changed(&|x| x.resume = Some("adopt-1-2".into())));
-        assert_ne!(base, changed(&|x| x.manifest.done = true));
-        assert_ne!(base, changed(&|x| x.brewfile.as_mut().unwrap().done = true));
-        assert_ne!(base, changed(&|x| x.candidates[0].copied = true));
-        assert_ne!(base, changed(&|x| x.candidates[0].linked = true));
-    }
-
-    #[test]
-    fn prior_base_accepts_only_the_recorded_bytes_plus_the_planned_append() {
-        let rec = |pre: &[u8], add: &str| PriorEdit {
-            path: "m".into(),
-            pre: sha256_hex(pre),
-            post: sha256_hex(&append(pre, add)),
-        };
-        let add = "[[resources]]\nid = \"x\"\n";
-        for pre in [&b"a = 1\n"[..], b"a = 1", b""] {
-            let r = rec(pre, add);
-            let now = append(pre, add);
-            assert_eq!(prior_base(&now, add, &r), Some(pre), "{pre:?}");
-            // Not yet appended, edited after the append, or another append: not its work.
-            assert_eq!(prior_base(pre, add, &r), None);
-            let mut edited = now.clone();
-            edited.extend_from_slice(b"# hand edit\n");
-            assert_eq!(prior_base(&edited, add, &r), None);
-            assert_eq!(prior_base(&now, "[[resources]]\nid = \"y\"\n", &r), None);
-            assert_eq!(prior_base(&now, "", &r), None);
         }
     }
 

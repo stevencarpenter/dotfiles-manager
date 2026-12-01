@@ -7,6 +7,7 @@
 //! rows still appear.
 
 use crate::{Ctx, Loaded, clip, header, load_resolved, no_root, plan_cmd, read_existing_binding};
+use dfm_engine::recover::Resolvable;
 use dfm_engine::{
     Dir, Fail, Layout, Loaded as StateLoaded, Store, Sys, fsys::Listing, merge, observe,
     verify_identity,
@@ -802,6 +803,8 @@ fn journal_rows(store: &Store, rows: &mut Vec<Row>) -> Vec<String> {
             ),
             &if e.op == "trial-adopt" {
                 adopt_fix(e)
+            } else if let Some(fix) = pathless_fix(e) {
+                fix
             } else {
                 "Wait for a running apply to finish, then run apply. An apply that holds the lock reports E_LOCKED. Doctor never settles or replays.".to_string()
             },
@@ -827,16 +830,21 @@ fn journal_rows(store: &Store, rows: &mut Vec<Row>) -> Vec<String> {
             ),
             &if u.unknown.op == "trial-adopt" {
                 adopt_fix(u.intent.unwrap_or(u.unknown))
+            } else if let Some(fix) = pathless_fix(u.intent.unwrap_or(u.unknown)) {
+                fix
             } else {
+                let q = id.replace('\'', "'\\''");
+                let how = match dfm_engine::recover::resolvable(&u) {
+                    Resolvable::FailedOnly(why) => {
+                        format!("`dfm state resolve '{q}' --as failed` ({why})")
+                    }
+                    Resolvable::DoneOrFailed => {
+                        format!("`dfm state resolve '{q}' --as done` or `--as failed`")
+                    }
+                };
                 format!(
-                "Run `dfm state recover` or apply: they settle the entry when the path shows a clear result. Otherwise check the path, then run `dfm state resolve '{}' --as done`{} or `--as failed`. Doctor never settles.",
-                id.replace('\'', "'\\''"),
-                if u.paths().nth(1).is_some() {
-                    " (this entry has more than one path and cannot be resolved as done)"
-                } else {
-                    ""
-                }
-            )
+                    "Run `dfm state recover` or apply: they settle the entry when the path shows a clear result. Otherwise check the path, then run {how}. Doctor never settles."
+                )
             },
         ));
     }
@@ -858,6 +866,32 @@ fn adopt_fix(e: &JournalEntry) -> String {
         e.resource,
         e.op_id.replace('\'', "'\\''")
     )
+}
+
+fn pathless_fix(e: &JournalEntry) -> Option<String> {
+    let run_of = |prefix: &str| {
+        e.op_id
+            .strip_prefix(prefix)
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+    };
+    let resolve = format!(
+        "dfm state resolve '{}' --as failed",
+        e.op_id.replace('\'', "'\\''")
+    );
+    let trial = &e.resource;
+    let why = "Its intent names no path, so neither apply nor `dfm state recover` settles it.";
+    Some(match e.op.as_str() {
+        "install" if run_of("trial-") => format!(
+            "{why} Check whether the provider installed the package, then run `{resolve}`. To end the trial, run `dfm purge {trial}`: it uninstalls no package without a verified install. Doctor never settles."
+        ),
+        "trial-script" if run_of("trial-") => format!(
+            "{why} Run `{resolve}`. To end the trial, run `dfm purge {trial}`: it retains what the unfinished run created. Doctor never settles."
+        ),
+        "uninstall" if run_of("purge-") => format!(
+            "{why} Run `dfm purge {trial}` again: it decides from the provider's live listing. Then run `{resolve}`. Doctor never settles."
+        ),
+        _ => return None,
+    })
 }
 
 /// Whether `entry` has the staged-name shape of an older build: `.<name>.<pid>.<n>.<nanos>.tmp`
@@ -1305,6 +1339,11 @@ fn profile_rows(
                     || std::fs::metadata(&real).is_ok_and(|m| may_alias_sensitive(&m, targets))
             })
     };
+    // Test seam: `DFM_FAILPOINT=doctor-probes:stop` delivers a stop request before the probes,
+    // the only way they refuse in a command that installs no signal handler.
+    if let Ok(fail) = crate::state_cmd::fail_from_env() {
+        let _ = fail.hit("doctor-probes");
+    }
     let packages = crate::adapters::package::package_facts(
         res,
         &runner,
@@ -1360,10 +1399,10 @@ fn profile_rows(
                 Level::Unknown,
                 &r.id,
                 &format!(
-                    "{} resource of module {}: installed state needs a probe",
-                    r.kind, r.module
+                    "{} resource of module {}: not probed, because the {} probes were refused",
+                    r.kind, r.module, r.kind
                 ),
-                "None in this build: probing is not built.",
+                &format!("See the `{} probes` row.", r.kind),
             )
             .optional()
         });

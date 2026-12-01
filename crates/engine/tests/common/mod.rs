@@ -3,9 +3,10 @@
 
 use dfm_engine::{Fail, Layout, Store, Sys};
 use dfm_model::binding::Binding;
+use dfm_model::plan::Binary;
 use dfm_model::state::{
-    BinaryId, Class, JournalEntry, Ledger, LedgerResource, OperationRecord, OwnedOutput, Phase,
-    ProfileRef, Receipt, Recovery, RecoveryOutput, RunResult, Stamp, Status, count_statuses,
+    Class, JournalEntry, Ledger, LedgerResource, OperationRecord, OwnedOutput, Phase, Receipt,
+    Recovery, RecoveryOutput, RunResult, Stamp, Status, count_statuses,
 };
 use dfm_model::{Code, Refusal};
 use std::fs;
@@ -162,32 +163,24 @@ pub fn receipt(stamp: &Stamp, op_id: &str, outputs: Vec<String>) -> Receipt {
         reload: None,
         upgrade: None,
     }];
+    let binary = Binary {
+        version: "0.1.0".into(),
+        sha256: "0".repeat(64),
+    };
     Receipt {
-        schema: dfm_model::state::SCHEMA,
-        op_id: op_id.into(),
-        command: "sync".into(),
-        update: false,
-        started_at: "2026-10-10T00:00:00.000000000Z".into(),
         finished_at: "2026-10-10T00:00:02.000000000Z".into(),
-        binary: BinaryId {
-            version: "0.1.0".into(),
-            commit: "unknown".into(),
-            sha256: "0".repeat(64),
-        },
-        profile: ProfileRef {
-            id: stamp.profile.clone(),
-            binding_digest: stamp.binding_digest.clone(),
-        },
-        machine_id: stamp.machine_id.clone(),
-        plan_digest: None,
-        approval: None,
-        sources: vec![],
-        approvals: vec![],
         result: RunResult {
             outcome: "ok".into(),
             exit_code: 0,
             counts: count_statuses(&ops),
         },
         operations: ops,
+        ..Receipt::begin(
+            op_id.into(),
+            "sync",
+            1_791_590_400_000_000_000,
+            &binary,
+            stamp,
+        )
     }
 }

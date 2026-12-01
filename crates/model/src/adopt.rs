@@ -43,10 +43,12 @@ pub fn link_block(id: &str, target: &str, source: &str) -> String {
     )
 }
 
-/// One provider package with the same hold policy as the trial.
+/// One provider package resource block, led by a blank line. It still writes
+/// `update_policy = "rolling"`: builds before the hold retirement require the field, so a
+/// machine on such a build that pulls the adopted module would refuse it.
 pub fn package_block(id: &str, adapter: &str, name: &str) -> String {
     format!(
-        "\n[[resources]]\nid = {}\nkind = \"package\"\nadapter = {}\n[resources.value]\nname = {}\nupdate_policy = \"hold\"\n",
+        "\n[[resources]]\nid = {}\nkind = \"package\"\nadapter = {}\n[resources.value]\nname = {}\nupdate_policy = \"rolling\"\n",
         quoted(id),
         quoted(adapter),
         quoted(name)
@@ -210,6 +212,15 @@ mod tests {
         assert_eq!(v["binary"].as_str(), Some("tools/boat"));
         let bare = script_block("boat", &ScriptDecl { env_from: &[], ..d });
         assert!(!bare.contains("env"), "{bare}");
+    }
+
+    #[test]
+    fn a_package_block_parses_and_declares_rolling() {
+        let text = package_block("atuin", "mise/v1", "atuin");
+        let doc: toml::Table = toml::from_str(&text).unwrap();
+        let v = &doc["resources"][0]["value"];
+        assert_eq!(v["name"].as_str(), Some("atuin"));
+        assert_eq!(v["update_policy"].as_str(), Some("rolling"));
     }
 
     #[test]

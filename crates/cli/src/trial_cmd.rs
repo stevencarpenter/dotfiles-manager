@@ -15,10 +15,10 @@ use dfm_model::display::{bounded_visible, visible};
 use dfm_model::plan::{Binary, PackageState, file_fingerprint};
 use dfm_model::resolve::{Table, Value};
 use dfm_model::state::{
-    Approval, Baseline, BaselinePath, BinaryId, Class, JournalEntry, MAX_BYTES, OperationRecord,
-    Phase, ProfileRef, Receipt, Recovery, RunResult, SCHEMA, SHELLS, Stamp, Status,
-    TRIAL_SCHEMA_DATA, TRIAL_SCHEMA_VERSIONS, TrialInstall, TrialPackage, TrialRecord,
-    TrialVersions, count_statuses, rfc3339, valid_id, valid_path,
+    Baseline, BaselinePath, Class, JournalEntry, MAX_BYTES, OperationRecord, Phase, Receipt,
+    Recovery, RunResult, SCHEMA, SHELLS, Stamp, Status, TRIAL_SCHEMA_DATA, TRIAL_SCHEMA_VERSIONS,
+    TrialInstall, TrialPackage, TrialRecord, TrialVersions, count_statuses, rfc3339, valid_id,
+    valid_path,
 };
 use dfm_model::{Code, Exit, Refusal};
 use serde_json::json;
@@ -195,13 +195,31 @@ pub fn parse_args(m: &clap::ArgMatches) -> Result<Args, Refusal> {
     })
 }
 
+fn check_new_id(store: &Store, trial_id: &str) -> Result<(), Refusal> {
+    let file = format!("{trial_id}.json");
+    match store.load().trials.into_iter().find(|(n, _)| *n == file) {
+        None => Ok(()),
+        Some((_, r)) => Err(id_taken(trial_id, r.is_ok_and(|t| !t.is_active()))),
+    }
+}
+
+fn id_taken(trial_id: &str, adopted: bool) -> Refusal {
+    let fix = if adopted {
+        "pass another --id (an adopted trial keeps its record)".to_string()
+    } else {
+        format!("pass another --id, or end it with dfm purge {trial_id}")
+    };
+    Refusal::new(
+        Code::Conflict,
+        format!(
+            "trial {trial_id} already exists in state/trials/; nothing was changed. Fix: {fix}"
+        ),
+    )
+}
+
 fn package_value(name: &str) -> Value {
     let mut t = Table::new();
     t.insert("name".into(), Value::String(name.into()));
-    // The trial's own plan only installs: the package adapters require a policy, and `hold` is
-    // the one a baseline can stand behind. Updates come later, as for an adopted tool: `brew` in
-    // sync (docs/upgrade.md) and `packages --update` for mise (docs/toolchains.md).
-    t.insert("update_policy".into(), Value::String("hold".into()));
     Value::Table(t)
 }
 
@@ -627,6 +645,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     let readable =
         Store::open_read(sys, &layout, fail.clone())?.ok_or_else(crate::state_lost_refusal)?;
     readable.require_identity(&binding)?;
+    check_new_id(&readable, &trial_id)?;
     let paths = candidates(&layout.home, &tool, &args.configs)?;
     // A data candidate that is also a configuration candidate is observed once, as configuration.
     for p in &paths {
@@ -689,18 +708,6 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             ),
         ));
     };
-    let file = format!("{trial_id}.json");
-    let conflict = || {
-        Refusal::new(
-            Code::Conflict,
-            format!(
-                "trial {trial_id} already exists in state/trials/; nothing was changed. Fix: pass another --id, or purge it with dfm purge"
-            ),
-        )
-    };
-    if readable.load().trials.iter().any(|(n, _)| *n == file) {
-        return Err(conflict());
-    }
     drop(readable);
     fail.hit("trial-before-lock")?;
 
@@ -727,7 +734,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     // replaced.
     let mut record = locked.record(started, &op_id);
     if !store.create_trial(&record)? {
-        return Err(store.stamp(conflict()));
+        return Err(store.stamp(id_taken(&trial_id, false)));
     }
 
     // From here on the record exists and every outcome, journaled or not, ends in a receipt and
@@ -904,36 +911,15 @@ pub(super) fn conclude(
         upgrade: None,
     }];
     let receipt = Receipt {
-        schema: SCHEMA,
-        op_id: op_id.into(),
-        command: "trial".into(),
-        update: false,
-        started_at: rfc3339(started),
         finished_at: rfc3339(finished),
-        binary: BinaryId {
-            version: binary.version,
-            commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
-            sha256: binary.sha256,
-        },
-        profile: ProfileRef {
-            id: stamp.profile,
-            binding_digest: stamp.binding_digest,
-        },
-        machine_id: stamp.machine_id,
-        plan_digest: Some(digest.clone()),
-        approval: Some(Approval {
-            kind: "yes_plan".into(),
-            plan_digest: digest,
-            at: rfc3339(started),
-        }),
-        sources: vec![],
-        approvals: vec![],
         result: RunResult {
             outcome: exit.name().into(),
             exit_code: exit.code(),
             counts: count_statuses(&ops),
         },
         operations: ops,
+        ..Receipt::begin(op_id.into(), "trial", started, &binary, &stamp)
+            .approved("yes_plan", &digest)
     };
     let receipt_name = store.write_receipt(&receipt);
     let error = error.map_or(String::new(), |e| format!(": {e}"));

@@ -457,6 +457,43 @@ fn doctor_shows_provider_version_and_path_selection_and_reports_another_owner_un
 }
 
 #[test]
+fn doctor_marks_each_package_unprobed_when_the_package_probes_are_refused() {
+    let fx = Fx::new();
+    fx.installed("brew", "atuin 18.24.1\n");
+    fx.installed("mise", "");
+    let o = fx
+        .cmd(&["doctor", "--root", fx.root_arg(), "--json"])
+        .env("DFM_FAILPOINT", "doctor-probes:stop")
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("{e}\n{}\n{}", stderr(&o), text(&o.stdout)));
+    let rows = v["rows"].as_array().unwrap();
+    let row = |subject: &str| {
+        rows.iter()
+            .find(|r| r["subject"] == subject)
+            .unwrap_or_else(|| panic!("no {subject} row in {v:#}"))
+    };
+    assert_eq!(row("package probes")["code"], "E_TERMINATED", "{v:#}");
+    for id in ["extra.atuin", "extra.duckdb"] {
+        let r = row(id);
+        assert_eq!(
+            (r["status"].as_str(), r["code"].as_str()),
+            (Some("UNKNOWN"), Some("D_PROBING_NOT_BUILT")),
+            "{r}"
+        );
+        assert!(
+            r["detail"]
+                .as_str()
+                .unwrap()
+                .contains("probes were refused"),
+            "{r}"
+        );
+        assert_eq!(r["fix"], "See the `package probes` row.", "{r}");
+    }
+}
+
+#[test]
 fn missing_packages_are_installed_once_installed_ones_are_current_and_the_env_is_rebuilt() {
     let fx = Fx::new();
     fx.installed("brew", "atuin 18.24.1\n");

@@ -193,10 +193,6 @@ pub enum Approval {
 impl Approval {
     pub const ALL: [Approval; 2] = [Approval::Disruptive, Approval::Adopt];
 
-    pub fn from_flag(flag: &str) -> Option<Approval> {
-        Approval::ALL.into_iter().find(|a| a.flag() == flag)
-    }
-
     /// The approval an operation needs: a removal or a service restart is disruptive, an
     /// adoption and the first write into an existing co-owned file (`takeover`) are adoptions.
     pub fn of(op: &Operation) -> Option<Approval> {
@@ -594,6 +590,12 @@ pub fn check_journal_capacity(
     Ok(())
 }
 
+struct OpenPath {
+    id: String,
+    /// `None`: the entry became unknown in this run, so settling never worked it out.
+    resolvable: Option<recover::Resolvable>,
+}
+
 struct Exec<'a, 'r> {
     run: &'a Run<'r>,
     plan: &'a Plan,
@@ -602,9 +604,7 @@ struct Exec<'a, 'r> {
     warnings: Vec<String>,
     /// Journal intents per planner journal id, so an id is never reused after a partial apply.
     attempts: BTreeMap<String, u32>,
-    /// Paths whose state is unknown (an interrupted or unconfirmed operation). Nothing more is
-    /// done to them in this run.
-    unknown_paths: BTreeMap<String, String>,
+    unknown_paths: BTreeMap<String, OpenPath>,
     /// Resources with an `unknown` entry that has no intent record, so no path is known. Every
     /// operation of the resource is blocked. Resource name to journal id.
     unknown_resources: BTreeMap<String, String>,
@@ -653,25 +653,6 @@ fn failed(r: Refusal) -> Ended {
     Ended::Failed(r, None)
 }
 
-fn step_name(op: &Operation) -> &'static str {
-    match op.action {
-        Action::CreateDir => JournalEntry::CREATE_DIR,
-        Action::CreateLink => "create-link",
-        Action::ReplaceLink => "replace-link",
-        Action::CreateFile => "create-file",
-        Action::UpdateFile => "update-file",
-        Action::Remove => "remove",
-        Action::Adopt => "adopt",
-        Action::AdoptFile => "adopt-file",
-        Action::Retire => "retire",
-        Action::Install => "install",
-        Action::Upgrade => "upgrade",
-        Action::Start => "start",
-        Action::Restart => "restart",
-        Action::None => "none",
-    }
-}
-
 /// The live file of a merge, as read under the lock.
 struct MergeRead {
     live: Option<Vec<u8>>,
@@ -703,12 +684,11 @@ impl Exec<'_, '_> {
         rfc3339(self.clock.get())
     }
 
-    /// The journal id that holds `abs` (or a descendant or ancestor of it) in an unknown state.
-    fn path_unknown(&self, abs: &str) -> Option<&str> {
+    fn path_unknown(&self, abs: &str) -> Option<&OpenPath> {
         self.unknown_paths
             .iter()
             .find(|(u, _)| recover::related(u, abs))
-            .map(|(_, id)| id.as_str())
+            .map(|(_, open)| open)
     }
 
     fn abs(&self, rel: &str) -> Result<String, Refusal> {
@@ -749,7 +729,7 @@ impl Exec<'_, '_> {
         self.run.store.append_journal(&JournalEntry {
             schema: SCHEMA,
             op_id: id.into(),
-            op: step_name(op).into(),
+            op: op.action.step().into(),
             phase,
             at,
             resource: op.resource.clone(),
@@ -886,15 +866,13 @@ impl Exec<'_, '_> {
     /// Blocks an operation whose path (or resource, for an entry with no recorded path) holds
     /// an `unknown` outcome that no probe settled.
     fn unknown_block(&self, op: &Operation, rel: &str, abs: &str) -> Result<(), Ended> {
-        if let Some(id) = self.path_unknown(abs) {
+        if let Some(open) = self.path_unknown(abs) {
             return Err(blocked(
                 Code::OpInterrupted,
                 format!(
-                    "{rel}: operation {id} left it in an unknown state. Nothing was changed. {}",
-                    recover::fix_text(
-                        id,
-                        self.unknown_paths.values().filter(|v| *v == id).count() > 1
-                    )
+                    "{rel}: operation {} left it in an unknown state. Nothing was changed. {}",
+                    open.id,
+                    recover::fix_text(&open.id, open.resolvable)
                 ),
             ));
         }
@@ -927,7 +905,13 @@ impl Exec<'_, '_> {
     /// is `unknown`, its path is blocked for the rest of the run, and it is not a plain failure.
     fn after_intent(&mut self, e: Refusal, id: &str, abs: &str) -> Ended {
         if e.code == Code::IoUnconfirmed {
-            self.unknown_paths.insert(abs.into(), id.into());
+            // No later operation of this run reads `resolvable`: an unknown outcome stops
+            // every further change, and the next run takes it from the settled journal.
+            let open = OpenPath {
+                id: id.into(),
+                resolvable: None,
+            };
+            self.unknown_paths.insert(abs.into(), open);
             Ended::Unknown(e, Some(id.into()))
         } else {
             Ended::Failed(e, Some(id.into()))
@@ -1954,7 +1938,7 @@ impl Exec<'_, '_> {
                                 "postcondition failed for {}: the launcher reports {} after the {}",
                                 op.id,
                                 s.state(),
-                                step_name(op)
+                                op.action.step()
                             ),
                         )),
                     }
@@ -1983,7 +1967,7 @@ impl Exec<'_, '_> {
                 format!(
                     "{}: the launcher accepted the {} and did not report completion in time ({detail}); the next run probes again",
                     op.id,
-                    step_name(op)
+                    op.action.step()
                 ),
             );
             let why = dfm_model::display::bounded_visible(&r.detail, 1024);
@@ -2398,7 +2382,11 @@ fn settle(ex: &mut Exec<'_, '_>) -> Result<(), Refusal> {
     for o in settled.open {
         if o.has_paths {
             for p in o.paths {
-                ex.unknown_paths.insert(p, o.id.clone());
+                let open = OpenPath {
+                    id: o.id.clone(),
+                    resolvable: Some(o.resolvable),
+                };
+                ex.unknown_paths.insert(p, open);
             }
         } else {
             ex.unknown_resources.insert(o.resource, o.id);

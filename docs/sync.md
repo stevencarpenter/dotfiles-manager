@@ -6,7 +6,8 @@ The `sync` command: pull the latest configuration and bring the machine to it: c
 | --- | --- |
 | The lock `[[sources]]` entries, their validation, the canonical origin check and the origin grants document | `crates/model/src/lock.rs` |
 | `state/grants.json` read and write | `crates/engine/src/store.rs` (`read_grants`, `write_grants`) |
-| The command: lock, trust, git through the runner, staging, rehearsal, the combined plan and its parts, publication, then the run | `crates/cli/src/sync_cmd.rs` |
+| The command: trust, staging, rehearsal, the combined plan and its parts, publication, then the run | `crates/cli/src/sync_cmd.rs` |
+| Git through the runner (`Git`, `GIT_SETTINGS`), the checkout configuration rule, the lock read, the guarded checkouts and the tracked-file snapshot (`tracked_status`) | `crates/cli/src/git.rs` |
 | The probes, the pre-lock checks and the locked run (`probe`, `check_before_lock`, `execute_locked`) | `crates/cli/src/apply_cmd.rs` |
 | The combined plan (`Scope::Sync`) and the `produced-by:` prerequisite of a service | `crates/model/src/plan/build.rs` |
 | The act-time check of a published prerequisite (`service_prerequisites`) | `crates/engine/src/apply.rs` |

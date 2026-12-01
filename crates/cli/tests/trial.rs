@@ -89,7 +89,7 @@ impl Fx {
             fs::create_dir_all(&keg).unwrap();
             fs::write(
                 keg.join("INSTALL_RECEIPT.json"),
-                r#"{"source":{"tap":"homebrew/core"}}"#,
+                r#"{"source":{"tap":"homebrew/core"},"installed_on_request":true,"runtime_dependencies":[]}"#,
             )
             .unwrap();
         }
@@ -280,20 +280,15 @@ fn a_new_tool_is_installed_and_the_trial_record_survives_the_process() {
     let t = text(&o.stdout);
     assert!(t.contains("OK      D_TRIAL trial"), "{t}");
     assert!(t.contains("trials/trial-atuin"), "{t}");
-    // A second trial of the same tool is refused before any write.
-    let o = fx.trial(&["atuin", "--provider", BREW, "--preview"]);
-    let d2 = digest_of(&o);
-    assert_ne!(
-        d2, digest,
-        "the tool is installed now, so the decision changed"
-    );
-    let o = fx.trial(&["atuin", "--provider", BREW, "--yes-plan", &d2]);
-    assert_eq!(code(&o), 3, "{}", stderr(&o));
-    assert!(
-        stderr(&o).contains("E_CONFLICT trial trial-atuin already exists"),
-        "{}",
-        stderr(&o)
-    );
+    for last in [&["--preview"][..], &["--yes-plan", &digest]] {
+        let o = fx.trial(&[&["atuin", "--provider", BREW][..], last].concat());
+        assert_eq!(code(&o), 3, "{}", stderr(&o));
+        assert!(
+            stderr(&o).contains("E_CONFLICT trial trial-atuin already exists"),
+            "{}",
+            stderr(&o)
+        );
+    }
     assert_eq!(fx.entries("receipts").len(), 1);
 }
 
@@ -1398,6 +1393,23 @@ fn purge_keeps_a_formula_with_the_same_name_as_the_trial_cask() {
 }
 
 #[test]
+fn purge_removes_the_dependency_of_a_cask_trial() {
+    let fx = Fx::new();
+    fx.marker("official-cask", "atuin\n");
+    fx.marker("deps-atuin", "libsodium\n");
+    let pkg = "homebrew/cask/atuin";
+    let o = fx.trial(&[pkg, "--provider", BREW, "--preview"]);
+    let o = fx.trial(&[pkg, "--provider", BREW, "--yes-plan", &digest_of(&o)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(fx.cellar("libsodium").exists());
+    // The cask's own receipt names libsodium; the cask goes in the same purge.
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(!fx.fake.path().join("Caskroom/atuin").exists());
+    assert!(!fx.cellar("libsodium").exists(), "{}", text(&o.stdout));
+}
+
+#[test]
 fn purge_requires_the_version_evidence_matched_by_the_original_receipt() {
     let fx = Fx::new();
     fx.mise_trial();
@@ -1470,7 +1482,7 @@ fn purge_keeps_a_package_another_trial_uses() {
 }
 
 #[test]
-fn purge_pins_the_preview_and_only_removes_the_mise_version_the_trial_installed() {
+fn purge_pins_the_preview_to_the_installed_mise_versions() {
     let fx = Fx::new();
     fx.mise_trial();
     let o = fx.purge(&["trial-duckdb", "--preview"]);
@@ -1482,14 +1494,13 @@ fn purge_pins_the_preview_and_only_removes_the_mise_version_the_trial_installed(
     let o = fx.purge_approved("trial-duckdb");
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
     assert!(
-        fx.log().contains("mise uninstall duckdb@2.0.0 |"),
+        fx.log()
+            .contains("mise uninstall duckdb@2.0.0 duckdb@3.0.0 |"),
         "{}",
         fx.log()
     );
-    assert_eq!(
-        fs::read_to_string(fx.fake.path().join("installed-mise")).unwrap(),
-        "duckdb 3.0.0\n"
-    );
+    let db = fs::read_to_string(fx.fake.path().join("installed-mise")).unwrap();
+    assert_eq!(db.trim(), "");
 }
 
 #[test]
@@ -1839,4 +1850,546 @@ fn purge_refuses_a_trial_recorded_for_another_machine() {
     assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
     assert!(stderr(&o).contains("as other-machine"), "{}", stderr(&o));
     assert!(fx.cellar("atuin").exists());
+}
+
+impl Fx {
+    fn roll_keg(&self, name: &str, from: &str, to: &str) {
+        let rack = self.cellar(name);
+        fs::rename(rack.join(from), rack.join(to)).unwrap();
+    }
+}
+
+#[test]
+fn purge_removes_a_trial_package_and_dependency_that_an_update_rolled() {
+    let fx = Fx::new();
+    fx.marker("deps-atuin", "libsodium\n");
+    fx.brew_trial();
+    fx.home_put(".config/atuin/config.toml", "sync = true\n");
+    fx.roll_keg("atuin", "1.0.0", "1.1.0");
+    fx.roll_keg("libsodium", "1.0.0", "1.0.1");
+    let o = fx.purge(&["atuin", "--preview"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let t = text(&o.stdout);
+    assert!(
+        t.contains("action: uninstall homebrew/v1 atuin (trial version 1.0.0; installed: 1.1.0)"),
+        "{t}"
+    );
+    assert!(
+        t.contains(
+            "action: uninstall dependency homebrew/v1 libsodium (trial version 1.0.0; installed: 1.0.1)"
+        ),
+        "{t}"
+    );
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(!fx.cellar("atuin").exists() && !fx.cellar("libsodium").exists());
+    assert!(!fx.home.path().join(".config/atuin").exists());
+    assert!(fx.entries("trials").is_empty());
+}
+
+#[test]
+fn purge_removes_the_one_installed_version_of_a_rolled_mise_trial() {
+    let fx = Fx::new();
+    fx.mise_trial();
+    fx.marker("installed-mise", "duckdb 2.1.0\n");
+    let o = fx.purge_approved("trial-duckdb");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        fx.log().contains("mise uninstall duckdb@2.1.0 |"),
+        "{}",
+        fx.log()
+    );
+    let db = fs::read_to_string(fx.fake.path().join("installed-mise")).unwrap();
+    assert_eq!(db.trim(), "");
+    assert!(fx.entries("trials").is_empty());
+}
+
+#[test]
+fn purge_removes_a_single_homebrew_version_that_is_not_exact() {
+    let fx = Fx::new();
+    fx.marker("official-cask", "atuin\n");
+    let pkg = "homebrew/cask/atuin";
+    let o = fx.trial(&[pkg, "--provider", BREW, "--preview"]);
+    let o = fx.trial(&[pkg, "--provider", BREW, "--yes-plan", &digest_of(&o)]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let room = fx.fake.path().join("Caskroom/atuin");
+    fs::rename(room.join("1.0.0"), room.join("latest")).unwrap();
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        fx.log()
+            .contains("brew uninstall --cask homebrew/cask/atuin |"),
+        "{}",
+        fx.log()
+    );
+    assert!(!room.exists());
+    assert!(fx.entries("trials").is_empty());
+}
+
+#[test]
+fn a_mise_version_that_is_not_exact_blocks_the_purge() {
+    for odd in ["nightly", "temurin-21.0.5"] {
+        let fx = Fx::new();
+        fx.mise_trial();
+        fx.marker("installed-mise", &format!("duckdb 2.0.0\nduckdb {odd}\n"));
+        let o = fx.purge(&["trial-duckdb", "--preview"]);
+        assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+        let e = stderr(&o);
+        assert!(e.contains("E_CONFLICT"), "{e}");
+        assert!(
+            e.contains("the provider supplied no exact removable version"),
+            "{e}"
+        );
+        assert!(e.contains("uninstall duckdb with mise/v1 by hand"), "{e}");
+        assert!(!fx.log().contains("mise uninstall"), "{}", fx.log());
+        assert_eq!(fx.entries("trials").len(), 1);
+    }
+}
+
+#[test]
+fn purge_removes_every_mise_version_that_arrived_since_the_trial() {
+    let fx = Fx::new();
+    fx.mise_trial();
+    fx.marker("installed-mise", "duckdb 2.0.0\nduckdb 2.1.0\n");
+    let o = fx.purge(&["trial-duckdb", "--preview"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let t = text(&o.stdout);
+    assert!(
+        t.contains(
+            "action: uninstall mise/v1 duckdb (trial version 2.0.0; installed: 2.0.0, 2.1.0)"
+        ),
+        "{t}"
+    );
+    let o = fx.purge(&["trial-duckdb", "--yes-plan", &digest_of(&o)]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        fx.log()
+            .contains("mise uninstall duckdb@2.0.0 duckdb@2.1.0 |"),
+        "{}",
+        fx.log()
+    );
+    let db = fs::read_to_string(fx.fake.path().join("installed-mise")).unwrap();
+    assert_eq!(db.trim(), "");
+    assert!(fx.entries("trials").is_empty());
+
+    let fx = Fx::new();
+    fx.mise_trial();
+    fx.marker("installed-mise", "duckdb 2.1.0\nduckdb 2.2.0\n");
+    let o = fx.purge_approved("trial-duckdb");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        fx.log()
+            .contains("mise uninstall duckdb@2.1.0 duckdb@2.2.0 |"),
+        "{}",
+        fx.log()
+    );
+    assert!(fx.entries("trials").is_empty());
+}
+
+#[test]
+fn a_purge_that_cannot_tell_the_trial_version_changes_nothing_and_names_the_uninstall() {
+    let fx = Fx::new();
+    fx.brew_trial();
+    let config = fx.home_put(".config/atuin/config.toml", "sync = true\n");
+    fx.roll_keg("atuin", "1.0.0", "1.1.0");
+    fx.brew_installed("atuin 1.2.0\n");
+    let o = fx.purge(&["atuin", "--preview"]);
+    assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+    let e = stderr(&o);
+    assert!(e.contains("E_CONFLICT"), "{e}");
+    assert!(e.contains("installed: 1.1.0, 1.2.0"), "{e}");
+    let fix = "run brew uninstall --formula --force homebrew/core/atuin, then run dfm purge trial-atuin again";
+    assert!(e.contains(fix), "{e}");
+    let o = fx.purge(&["atuin", "--yes-plan", &digest_of(&o)]);
+    assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(!fx.log().contains("uninstall"), "{}", fx.log());
+    assert_eq!(fx.entries("trials").len(), 1);
+    assert!(config.exists());
+    let printed = fix
+        .strip_prefix("run brew ")
+        .unwrap()
+        .split(", then")
+        .next()
+        .unwrap();
+    let ran = Command::new(fx.bin().join("brew"))
+        .args(printed.split(' '))
+        .status()
+        .unwrap();
+    assert!(ran.success());
+    assert!(
+        !fx.cellar("atuin").exists(),
+        "one command removes every keg"
+    );
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(!config.exists());
+    assert!(fx.entries("trials").is_empty());
+}
+
+#[test]
+fn purge_keeps_a_rolled_package_that_pre_existed_or_another_trial_uses() {
+    let fx = Fx::new();
+    fx.brew_installed("atuin 18.24.1\n");
+    fx.brew_trial();
+    fx.roll_keg("atuin", "18.24.1", "18.25.0");
+    let o = fx.purge_approved("trial-atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        text(&o.stdout).contains("keep: uninstall homebrew/v1 atuin: existed before the trial"),
+        "{}",
+        text(&o.stdout)
+    );
+    assert!(!fx.log().contains("uninstall"), "{}", fx.log());
+    assert!(fx.cellar("atuin").join("18.25.0").exists());
+
+    let fx = Fx::new();
+    fx.brew_trial();
+    let o = fx.trial(&["atuin", "--provider", BREW, "--id", "again", "--preview"]);
+    let o = fx.trial(&[
+        "atuin",
+        "--provider",
+        BREW,
+        "--id",
+        "again",
+        "--yes-plan",
+        &digest_of(&o),
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    fx.roll_keg("atuin", "1.0.0", "1.1.0");
+    let o = fx.purge_approved("trial-atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        text(&o.stdout).contains("keep: uninstall homebrew/v1 atuin: trial again also uses it"),
+        "{}",
+        text(&o.stdout)
+    );
+    assert!(!fx.log().contains("uninstall"), "{}", fx.log());
+    assert!(fx.cellar("atuin").join("1.1.0").exists());
+}
+
+#[test]
+fn doctor_names_the_trial_or_purge_fix_for_an_intent_that_no_apply_settles() {
+    let fx = Fx::new();
+    let o = fx.trial(&["atuin", "--provider", BREW, "--preview"]);
+    let digest = digest_of(&o);
+    let o = fx
+        .cmd(
+            &[("DFM_FAILPOINT", "trial-after-intent:abort")],
+            &["trial", "atuin", "--provider", BREW, "--yes-plan", &digest],
+        )
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o.stdout));
+    let path = fx.state().join("journal.jsonl");
+    let install = fx.journal().remove(0);
+    let mut journal = fs::read_to_string(&path).unwrap();
+    for (op, id) in [("trial-script", "trial-1-2"), ("uninstall", "purge-1-2-1")] {
+        let mut e = install.clone();
+        e["op"] = op.into();
+        e["op_id"] = id.into();
+        journal.push_str(&format!("{e}\n"));
+    }
+    fs::write(&path, journal).unwrap();
+    let o = fx.run(&["doctor", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("{e}\n{}\n{}", text(&o.stdout), stderr(&o)));
+    let fix = |op: &str| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["kind"] == "intent"
+                    && r["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("operation {op} of run"))
+            })
+            .unwrap_or_else(|| panic!("no intent row for {op}: {v:#}"))["fix"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for op in ["install", "trial-script", "uninstall"] {
+        let f = fix(op);
+        assert!(!f.contains("run apply"), "{op}: {f}");
+        assert!(f.contains("dfm state resolve '"), "{op}: {f}");
+        assert!(f.contains("--as failed"), "{op}: {f}");
+    }
+    assert!(fix("install").contains("dfm purge trial-atuin"));
+    assert!(fix("uninstall").contains("Run `dfm purge trial-atuin` again"));
+    let o = fx.purge(&["trial-atuin", "--preview"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+}
+
+#[test]
+fn a_taken_trial_id_is_refused_at_the_preview_with_the_fix_its_record_allows() {
+    let fx = Fx::new();
+    fx.brew_trial();
+    let o = fx.trial(&["atuin", "--provider", BREW, "--preview"]);
+    assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        stderr(&o).contains("E_CONFLICT trial trial-atuin already exists")
+            && stderr(&o).contains("Fix: pass another --id, or end it with dfm purge trial-atuin"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(
+        !text(&o.stdout).contains("plan digest:"),
+        "{}",
+        text(&o.stdout)
+    );
+    let path = fx.state().join("trials/trial-atuin.json");
+    let mut t = fx.json(&path);
+    t["adopted"] = serde_json::json!({"op_id": "adopt-1-2", "module": "extra", "at_unix_ns": 9});
+    fs::write(&path, serde_json::to_vec(&t).unwrap()).unwrap();
+    let o = fx.trial(&["atuin", "--provider", BREW, "--preview"]);
+    assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+    let e = stderr(&o);
+    assert!(
+        e.contains("Fix: pass another --id (an adopted trial keeps its record)"),
+        "{e}"
+    );
+    assert!(!e.contains("dfm purge"), "{e}");
+}
+
+// ---- purge guards: module declarations and Homebrew receipts (docs/purge.md) ---------------------
+
+impl Fx {
+    /// Declares `name` with `adapter` in the `extra` module.
+    fn declare(&self, adapter: &str, name: &str) {
+        let id = name.replace(['@', '/'], "-");
+        self.put(
+            "base/modules/extra/module.toml",
+            &format!(
+                "{}\n[[resources]]\nid = \"{id}\"\nkind = \"package\"\nadapter = \"{adapter}\"\n[resources.value]\nname = \"{name}\"\n",
+                common::EXTRA
+            ),
+        );
+    }
+
+    /// Writes the install receipt of the keg `<name>/<version>` in the Cellar.
+    fn keg_receipt(&self, name: &str, version: &str, receipt: &str) {
+        let keg = self.cellar(name).join(version);
+        fs::create_dir_all(&keg).unwrap();
+        fs::write(keg.join("INSTALL_RECEIPT.json"), receipt).unwrap();
+    }
+
+    /// An installed formula `name` that `requires` the given formulae.
+    fn dependent(&self, name: &str, requires: &[&str]) {
+        let deps: Vec<String> = requires
+            .iter()
+            .map(|r| format!(r#"{{"full_name":"{r}"}}"#))
+            .collect();
+        self.keg_receipt(
+            name,
+            "1.0.0",
+            &format!(
+                r#"{{"source":{{"tap":"homebrew/core"}},"installed_on_request":true,"runtime_dependencies":[{}]}}"#,
+                deps.join(",")
+            ),
+        );
+    }
+}
+
+#[test]
+fn purge_keeps_a_package_a_module_declares_and_ends_the_trial() {
+    let fx = Fx::new();
+    fx.marker("deps-atuin", "libsodium\n");
+    fx.brew_trial();
+    fx.home_put(".config/atuin/config.toml", "sync = true\n");
+    fx.declare(BREW, "homebrew/core/atuin");
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let t = text(&o.stdout);
+    assert!(
+        t.contains("keep: uninstall homebrew/v1 atuin: module extra declares it (extra.homebrew-core-atuin)"),
+        "{t}"
+    );
+    assert!(
+        t.contains(
+            "keep: uninstall dependency homebrew/v1 libsodium: the trial package is retained"
+        ),
+        "{t}"
+    );
+    assert!(!fx.log().contains("brew uninstall"), "{}", fx.log());
+    assert!(fx.cellar("atuin").exists() && fx.cellar("libsodium").exists());
+    assert!(!fx.home.path().join(".config/atuin").exists());
+    assert!(fx.entries("trials").is_empty());
+}
+
+#[test]
+fn purge_keeps_a_dependency_a_module_declares() {
+    let fx = Fx::new();
+    fx.marker("deps-atuin", "libsodium\n");
+    fx.brew_trial();
+    fx.declare(BREW, "libsodium");
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let t = text(&o.stdout);
+    assert!(
+        t.contains("keep: uninstall dependency homebrew/v1 libsodium: module extra declares it (extra.libsodium)"),
+        "{t}"
+    );
+    assert!(!fx.cellar("atuin").exists());
+    assert!(fx.cellar("libsodium").exists());
+}
+
+#[test]
+fn purge_keeps_a_mise_tool_a_module_declares_in_an_overlapping_version() {
+    // The pinned trial `duckdb@2` removes only versions 2.x; the unpinned one removes every
+    // version, so any declaration of the tool overlaps it.
+    for (trial, declared, kept) in [
+        ("duckdb@2", "duckdb", true),
+        ("duckdb@2", "duckdb@2", true),
+        ("duckdb@2", "duckdb@1", false),
+        ("duckdb", "duckdb@1", true),
+    ] {
+        let fx = Fx::new();
+        let o = fx.trial(&[trial, "--provider", MISE, "--preview"]);
+        let o = fx.trial(&[trial, "--provider", MISE, "--yes-plan", &digest_of(&o)]);
+        assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+        fx.declare(MISE, declared);
+        let o = fx.purge_approved("trial-duckdb");
+        assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+        let t = text(&o.stdout);
+        assert_eq!(
+            t.contains("module extra declares it"),
+            kept,
+            "{declared}: {t}"
+        );
+        assert_eq!(
+            !fx.log().contains("mise uninstall"),
+            kept,
+            "{declared}: {}",
+            fx.log()
+        );
+        assert!(fx.entries("trials").is_empty());
+    }
+}
+
+#[test]
+fn purge_refuses_when_the_modules_cannot_be_read() {
+    let fx = Fx::new();
+    fx.brew_trial();
+    fx.put("base/modules/extra/module.toml", "schema = [\n");
+    let o = fx.purge(&["atuin", "--preview"]);
+    assert_ne!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(stderr(&o).contains("E_MANIFEST_INVALID"), "{}", stderr(&o));
+    assert!(fx.cellar("atuin").exists());
+    assert_eq!(fx.entries("trials").len(), 1);
+}
+
+#[test]
+fn purge_keeps_a_package_another_installed_formula_requires() {
+    let fx = Fx::new();
+    fx.marker("deps-atuin", "libsodium\n");
+    fx.brew_trial();
+    fx.dependent("other", &["atuin"]);
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let t = text(&o.stdout);
+    assert!(
+        t.contains(
+            "keep: uninstall homebrew/v1 atuin (trial version 1.0.0; installed: 1.0.0): the installed other requires it"
+        ),
+        "{t}"
+    );
+    assert!(
+        t.contains("libsodium: the trial package is retained"),
+        "{t}"
+    );
+    assert!(!fx.log().contains("brew uninstall"), "{}", fx.log());
+    assert!(fx.entries("trials").is_empty());
+
+    // A dependent keeps a rack with several versions too, instead of blocking the purge.
+    let fx = Fx::new();
+    fx.brew_trial();
+    fx.brew_installed("atuin 2.0.0\n");
+    fx.dependent("other", &["atuin"]);
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(text(&o.stdout).contains("the installed other requires it"));
+}
+
+#[test]
+fn purge_keeps_a_dependency_another_formula_requires_or_the_user_installed() {
+    let fx = Fx::new();
+    fx.marker("deps-atuin", "libsodium\nzstd\nlz4\n");
+    fx.brew_trial();
+    // The user installed zstd by name after the trial; zstd requires libsodium.
+    fx.keg_receipt(
+        "zstd",
+        "1.0.0",
+        r#"{"source":{"tap":"homebrew/core"},"installed_on_request":true,"runtime_dependencies":[{"full_name":"libsodium"}]}"#,
+    );
+    let o = fx.purge(&["atuin", "--preview"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let t = text(&o.stdout);
+    assert!(
+        t.contains("keep: uninstall dependency homebrew/v1 zstd (trial version 1.0.0; installed: 1.0.0): installed on request"),
+        "{t}"
+    );
+    assert!(
+        t.contains("keep: uninstall dependency homebrew/v1 libsodium (trial version 1.0.0; installed: 1.0.0): the installed zstd requires it"),
+        "{t}"
+    );
+    assert!(
+        t.contains("action: uninstall dependency homebrew/v1 lz4"),
+        "{t}"
+    );
+    let o = fx.purge(&["atuin", "--yes-plan", &digest_of(&o)]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(!fx.cellar("atuin").exists() && !fx.cellar("lz4").exists());
+    assert!(fx.cellar("zstd").exists() && fx.cellar("libsodium").exists());
+
+    // A receipt that does not say how the dependency was installed keeps it.
+    let fx = Fx::new();
+    fx.marker("deps-atuin", "libsodium\n");
+    fx.brew_trial();
+    fx.keg_receipt(
+        "libsodium",
+        "1.0.0",
+        r#"{"source":{"tap":"homebrew/core"},"runtime_dependencies":[]}"#,
+    );
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        text(&o.stdout).contains("libsodium (trial version 1.0.0; installed: 1.0.0): its install receipt does not say it was installed as a dependency"),
+        "{}",
+        text(&o.stdout)
+    );
+    assert!(fx.cellar("libsodium").exists());
+}
+
+#[test]
+fn purge_refuses_beside_an_install_receipt_it_cannot_read() {
+    let fx = Fx::new();
+    fx.brew_trial();
+    fx.keg_receipt("broken", "1.0.0", "not json");
+    let o = fx.purge(&["atuin", "--preview"]);
+    assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+    let e = stderr(&o);
+    assert!(e.contains("E_PROBE_FAILED"), "{e}");
+    assert!(e.contains("brew reinstall broken"), "{e}");
+    assert!(fx.cellar("atuin").exists());
+}
+
+#[test]
+fn brew_refusing_several_dependencies_at_once_keeps_each() {
+    let fx = Fx::new();
+    fx.marker("deps-atuin", "libsodium\nzstd\n");
+    // Brew sees a dependent that the receipts do not name (a build dependency, a renamed formula).
+    fx.marker("needed-libsodium", "other\n");
+    fx.marker("needed-zstd", "other\n");
+    fx.brew_trial();
+    let o = fx.purge_approved("atuin");
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let t = text(&o.stdout);
+    assert!(
+        t.contains("kept: brew uninstall libsodium zstd: an installed formula still needs it"),
+        "{t}"
+    );
+    assert!(fx.cellar("libsodium").exists() && fx.cellar("zstd").exists());
+    assert!(fx.entries("trials").is_empty());
 }

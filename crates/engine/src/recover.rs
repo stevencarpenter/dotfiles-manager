@@ -8,7 +8,7 @@ use crate::apply::components;
 use crate::fsys::{Dir, Peek, PeekTo, Sys};
 use crate::store::{Probe, Store, now_ns};
 use dfm_model::fold;
-use dfm_model::plan::{MAX_HASHED_BYTES, link_fingerprint};
+use dfm_model::plan::{Action, LedgerFirst, MAX_HASHED_BYTES, link_fingerprint};
 use dfm_model::state::{
     Class, JournalEntry, LedgerResource, OwnedOutput, Phase, RecoveryOutput, Unresolved, rfc3339,
     unfinished, unresolved,
@@ -125,6 +125,8 @@ pub struct Open {
     /// Whether the intent recorded at least one path. An intent with an empty list is treated
     /// like a missing intent: nothing can be probed or blocked by path.
     pub has_paths: bool,
+    /// How `state resolve` may settle it ([`resolvable`]).
+    pub resolvable: Resolvable,
 }
 
 /// What settling did.
@@ -174,10 +176,10 @@ pub(crate) fn settle_all(
                 .iter()
                 .any(|r| r.resource == resource))
     };
-    // Settle existing ownership before closing an update, replacement or removal. A failed
-    // ledger write leaves the intent open for the next recovery.
+    // Ownership is settled before an update, replacement, takeover or removal is closed, so a
+    // failed ledger write leaves the intent open for the next recovery.
     for i in unfinished(&store.read_journal_lenient()?) {
-        if !matches!(i.op.as_str(), "update-file" | "replace-link" | "remove") {
+        if ledger_first(i) == LedgerFirst::Nothing {
             continue;
         }
         let (probe, live) = inspect(store, w, i);
@@ -242,6 +244,7 @@ pub(crate) fn settle_all(
                 resource: e.resource.clone(),
                 paths: u.paths().map(str::to_string).collect(),
                 has_paths: u.paths().next().is_some(),
+                resolvable: resolvable(&u),
             }),
         }
     }
@@ -299,6 +302,10 @@ fn sweep_stages(store: &Store, (sys, home, home_path): Where<'_>) -> Result<Vec<
         }
     }
     Ok(left)
+}
+
+fn ledger_first(e: &JournalEntry) -> LedgerFirst {
+    Action::from_step(&e.op).map_or(LedgerFirst::Nothing, Action::ledger_first)
 }
 
 fn marked(e: &JournalEntry) -> bool {
@@ -363,6 +370,7 @@ pub(crate) fn close_done(
     own: Own<'_>,
 ) -> Result<(), Refusal> {
     let e = u.unknown;
+    let action = Action::from_step(&e.op);
     let first = u
         .intent
         .and_then(|i| i.recovery.as_ref())
@@ -371,7 +379,7 @@ pub(crate) fn close_done(
     // can be settled again once the ledger is repaired.
     let auto_known = match (&own, first) {
         (Own::Auto(known), Some(out))
-            if e.class == Class::Normal && e.op != "remove" && marked(e) =>
+            if e.class == Class::Normal && action != Some(Action::Remove) && marked(e) =>
         {
             known(&e.resource, &out.path)?
         }
@@ -382,12 +390,16 @@ pub(crate) fn close_done(
         (Some(out), Some(live)) => finished_output(e, out, live),
         _ => None,
     };
-    // An update or replace already owns its path with the old fingerprint. The ledger moves
-    // first: a failure leaves no terminal entry, and the next run repairs it.
+    // An update or replace already owns its path under the old fingerprint, and a takeover
+    // (`adopt-file`) was approved to own what it made. The ledger moves before the `done` entry,
+    // so a crash leaves no terminal entry and the next run repairs it.
     if let Some(owned) = &finished
-        && matches!(e.op.as_str(), "update-file" | "replace-link")
         && e.class == Class::Normal
-        && holds_other_fingerprint(store, &e.resource, owned)?
+        && match ledger_first(e) {
+            LedgerFirst::Record => true,
+            LedgerFirst::Replace => holds_other_fingerprint(store, &e.resource, owned)?,
+            LedgerFirst::Forget | LedgerFirst::Nothing => false,
+        }
     {
         record_output(
             store,
@@ -397,7 +409,7 @@ pub(crate) fn close_done(
         )?;
     }
     if e.class == Class::Normal
-        && e.op == "remove"
+        && ledger_first(e) == LedgerFirst::Forget
         && let Some(out) = first
     {
         forget_output(store, &e.resource, &e.op_id, &out.path)?;
@@ -417,7 +429,7 @@ pub(crate) fn close_done(
             }
         }
     }
-    let creates = matches!(e.op.as_str(), "create-link" | "create-file");
+    let creates = matches!(action, Some(Action::CreateLink | Action::CreateFile));
     let Some(owned) = finished else {
         return Ok(());
     };
@@ -532,17 +544,54 @@ pub(crate) fn quoted(id: &str) -> String {
     format!("'{}'", id.replace('\'', "'\\''"))
 }
 
-/// The text that tells an operator how to clear an open entry. `multi` is true for an entry
-/// with more than one recorded path, which cannot be resolved as done.
-pub(crate) fn fix_text(id: &str, multi: bool) -> String {
+/// How `state resolve` may settle an open entry ([`resolve`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolvable {
+    /// `--as done`, when the path holds the expected result, or `--as failed`.
+    DoneOrFailed,
+    /// Only `--as failed`, for the reason given.
+    FailedOnly(&'static str),
+}
+
+/// Done needs an intent with one recorded path and a result to compare there: the expected
+/// fingerprint, or the kind of entry for a removal or a new directory. A sensitive output
+/// records no fingerprint.
+pub fn resolvable(u: &Unresolved<'_>) -> Resolvable {
+    use Resolvable::FailedOnly;
+    let Some(intent) = u.intent else {
+        return FailedOnly("an entry with no intent record cannot be resolved as done");
+    };
+    let outputs = intent
+        .recovery
+        .as_ref()
+        .map_or(&[][..], |r| r.outputs.as_slice());
+    match outputs {
+        [] => FailedOnly("an entry with no recorded path cannot be resolved as done"),
+        [out]
+            if out.expected_sha256.is_none()
+                && !matches!(intent.op.as_str(), "remove" | JournalEntry::CREATE_DIR) =>
+        {
+            FailedOnly(
+                "an entry that records no fingerprint, such as a sensitive output, cannot be resolved as done",
+            )
+        }
+        [_] => Resolvable::DoneOrFailed,
+        _ => FailedOnly("an entry with more than one path cannot be resolved as done"),
+    }
+}
+
+/// `None`: the entry became unknown in this run, and how it may be resolved was not worked out.
+pub(crate) fn fix_text(id: &str, resolvable: Option<Resolvable>) -> String {
     let q = quoted(id);
-    let done = if multi {
-        "(this entry has more than one path and cannot be resolved as done)"
-    } else {
-        "(the path holds the result the operation expected)"
+    let how = match resolvable {
+        Some(Resolvable::FailedOnly(why)) => format!("`dfm state resolve {q} --as failed` ({why})"),
+        Some(Resolvable::DoneOrFailed) => format!(
+            "`dfm state resolve {q} --as done` (the path holds the result the operation expected) or `--as failed`"
+        ),
+        None => format!("`dfm state resolve {q}` with the `--as` value that doctor names"),
     };
     format!(
-        "Fix: run `dfm state recover` (it settles what the machine shows clearly) or apply. If the entry stays open, check the path, then run `dfm state resolve {q} --as done` {done} or `--as failed`"
+        "Fix: run `dfm state recover` (it settles what the machine shows clearly) or apply. If the entry stays open, check the path, then run {how}"
     )
 }
 
@@ -609,7 +658,17 @@ pub(crate) fn related(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::quoted;
+    use super::{Resolvable, fix_text, quoted};
+
+    #[test]
+    fn the_fix_offers_done_only_when_settling_found_it_allowed() {
+        let done = "--as done` (the path";
+        assert!(fix_text("j", Some(Resolvable::DoneOrFailed)).contains(done));
+        let refused = fix_text("j", Some(Resolvable::FailedOnly("why")));
+        assert!(refused.contains("--as failed` (why)") && !refused.contains("--as done"));
+        let unchecked = fix_text("j", None);
+        assert!(!unchecked.contains("--as done") && unchecked.contains("doctor names"));
+    }
 
     #[test]
     fn a_quoted_id_is_raw_so_the_command_escapes_it_once() {

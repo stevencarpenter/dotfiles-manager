@@ -97,20 +97,19 @@ pub fn name(value: &Value) -> Result<String, Refusal> {
     Ok(n.to_string())
 }
 
-/// The declared `update_policy`, one of `rolling`, `hold` and `native-request`. Any other
-/// value is a manifest error, so a typo is refused instead of holding the package silently.
-pub(super) fn policy(value: &Value) -> Result<&str, Refusal> {
-    let p = value
-        .get("update_policy")
-        .and_then(Value::as_str)
-        .unwrap_or("unset");
-    if matches!(p, "rolling" | "hold" | "native-request") {
-        Ok(p)
-    } else {
-        Err(Refusal::new(
+/// A package has no hold: dfm rolls every package manager (owner decision of 2026-11-30).
+/// `update_policy = "rolling"` is still accepted, because builds before that decision require
+/// the field; any other value is refused, so a manifest that still asks for a hold says so.
+fn update_policy(value: &Value) -> Result<(), Refusal> {
+    match value.get("update_policy") {
+        None => Ok(()),
+        Some(p) if p.as_str() == Some("rolling") => Ok(()),
+        Some(p) => Err(Refusal::new(
             Code::ManifestInvalid,
-            format!("update_policy must be rolling, hold or native-request, not {p}"),
-        ))
+            format!(
+                "update_policy = {p} is retired: dfm rolls every package manager and holds no package. Fix: delete the update_policy line"
+            ),
+        )),
     }
 }
 
@@ -773,7 +772,7 @@ pub(crate) fn ungranted_state(r: &ResolvedResource, identity: String) -> Package
 }
 
 /// Whether the bound checkout declared the source of `r` (its [`SOURCE_ADAPTERS`] pointer).
-/// `nested` holds the nested source paths of the lock (`sync_cmd::nested_paths`); `None`, an
+/// `nested` holds the nested source paths of the lock (`git::nested_paths`); `None`, an
 /// unreadable lock, is never the owner's.
 pub(crate) fn owner_source(nested: Option<&[String]>, r: &ResolvedResource) -> bool {
     match (source_pointer(&r.adapter), nested) {
@@ -1070,7 +1069,7 @@ pub(crate) fn uv_source_probe(
 ) -> Result<PackageState, Refusal> {
     let value = &r.value;
     let pkg = uv_source_name(value)?;
-    let policy = policy(value)?;
+    update_policy(value)?;
     let text = source_text(value).unwrap_or_default();
     let Some(cx) = cx else {
         if !text.starts_with("path:") {
@@ -1079,8 +1078,7 @@ pub(crate) fn uv_source_probe(
         return Ok(PackageState::Missing(Vec::new()));
     };
     let source = checked_source(r, cx)?;
-    let may_upgrade =
-        updating && policy == "rolling" && matches!(source, UvSource::Git { rev: None, .. });
+    let may_upgrade = updating && matches!(source, UvSource::Git { rev: None, .. });
     let current = match installed_uv_source(&runner.home, &pkg, (!may_upgrade).then_some(&source)) {
         Ok(s) => s,
         Err(why) => return Ok(PackageState::Unknown(why)),
@@ -1328,9 +1326,7 @@ pub(crate) fn maintain_sourced(
     }
     let state = match maintain(runner, UV_TOOL, value)? {
         // `maintain` holds every git receipt; a ref-less source is the rolling form.
-        PackageState::Held(_)
-            if matches!(source, UvSource::Git { rev: None, .. }) && policy(value)? == "rolling" =>
-        {
+        PackageState::Held(_) if matches!(source, UvSource::Git { rev: None, .. }) => {
             match (
                 probe(runner, UV_TOOL, value)?,
                 other_owner(runner, UV_TOOL, &pkg),
@@ -1393,7 +1389,7 @@ fn installed_versions(stdout: &[u8]) -> Option<Vec<String>> {
 
 /// Whether an installed version satisfies the declared one: equal, or longer by whole
 /// components (`20.20.2` satisfies `20` and `20.20`; `2.1.0` does not satisfy `20`).
-fn version_matches(have: &str, want: &str) -> bool {
+pub(crate) fn version_matches(have: &str, want: &str) -> bool {
     want.is_empty()
         || have
             .strip_prefix(want)
@@ -1485,7 +1481,7 @@ fn skipped(adapter: &str, d: &Path, shims: &Path) -> bool {
 /// does not list it.
 pub fn probe(runner: &Runner, adapter: &str, value: &Value) -> Result<PackageState, Refusal> {
     let pkg = name(value)?;
-    policy(value)?;
+    update_policy(value)?;
     let state = match adapter {
         HOMEBREW => brew_probe(runner, &pkg),
         MISE => mise_probe(runner, &pkg),
@@ -1644,29 +1640,67 @@ pub fn trial_versions(
     Ok(versions)
 }
 
-/// A floating provider label cannot identify one installed version for purge.
-pub fn removable_trial_version(adapter: &str, version: &str) -> bool {
-    match adapter {
-        MISE => {
-            version.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                && version
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c))
-        }
-        HOMEBREW => {
-            !version.eq_ignore_ascii_case("latest") && !version.eq_ignore_ascii_case("head")
-        }
-        _ => false,
-    }
+/// Requires a leading digit: `mise uninstall <tool>@<version>` must name one installed version.
+pub fn exact_mise_version(version: &str) -> bool {
+    version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && version
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c))
 }
 
-pub fn uninstall_version(
+pub fn uninstall_versions(
     runner: &Runner,
     adapter: &str,
     selector: &str,
-    version: &str,
+    versions: &[String],
 ) -> Result<(), Refusal> {
-    let (program, args, env) = match adapter {
+    let (program, args, env) = uninstall_all(adapter, selector, versions)?;
+    change(
+        runner,
+        program,
+        &args,
+        &env,
+        &format!("{program} uninstall {selector}"),
+    )
+}
+
+/// The command a person runs to uninstall every version in `versions`. For Homebrew it adds
+/// `--force`, which removes every keg of the rack: without it `brew uninstall` removes one.
+pub fn uninstall_command(adapter: &str, selector: &str, versions: &[String]) -> Option<String> {
+    let (program, mut args, _) = uninstall_all(adapter, selector, versions).ok()?;
+    if adapter == HOMEBREW {
+        args.insert(2, "--force".into());
+    }
+    Some(
+        std::iter::once(program.to_string())
+            .chain(args)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+type Argv = (&'static str, Vec<String>, Vec<(String, String)>);
+
+fn uninstall_all(adapter: &str, selector: &str, versions: &[String]) -> Result<Argv, Refusal> {
+    let mut all: Option<Argv> = None;
+    for v in versions {
+        let (program, args, env) = uninstall_args(adapter, selector, v)?;
+        match &mut all {
+            None => all = Some((program, args, env)),
+            Some((_, words, _)) => {
+                for a in args {
+                    if !words.contains(&a) {
+                        words.push(a);
+                    }
+                }
+            }
+        }
+    }
+    all.ok_or_else(|| Refusal::new(Code::StateInvalid, "no version to uninstall"))
+}
+
+fn uninstall_args(adapter: &str, selector: &str, version: &str) -> Result<Argv, Refusal> {
+    Ok(match adapter {
         HOMEBREW => {
             let (tap, n) = selector
                 .rsplit_once('/')
@@ -1695,7 +1729,7 @@ pub fn uninstall_version(
         }
         MISE => {
             let tool = tool_and_version(selector).0;
-            if !valid_name(tool) || !removable_trial_version(adapter, version) {
+            if !valid_name(tool) || !exact_mise_version(version) {
                 return Err(Refusal::new(
                     Code::StateInvalid,
                     "cannot uninstall a non-versioned mise selector",
@@ -1713,19 +1747,133 @@ pub fn uninstall_version(
                 "unsupported trial package provider",
             ));
         }
-    };
-    change(
-        runner,
-        program,
-        &args,
-        &env,
-        &format!("{program} uninstall {selector}"),
+    })
+}
+
+/// The most formula kegs and casks [`brew_kegs`] reads.
+const MAX_KEGS: usize = 10_000;
+
+/// One installed formula keg or cask, from its install receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrewKeg {
+    /// The rack name: a formula's short name, or the cask token.
+    pub name: String,
+    /// A cask in the Caskroom, not a formula keg; a formula and a cask can share a name.
+    pub cask: bool,
+    /// `installed_on_request`, when the receipt holds it as a bool.
+    pub on_request: Option<bool>,
+    /// The short names of the formulae it needs at run time (`runtime_dependencies`).
+    pub requires: Vec<String>,
+}
+
+/// Every formula keg in the Cellar and every cask in the Caskroom, from their install receipts,
+/// which `brew uninstall` reads for its own dependents check. No formula loads. A receipt that
+/// cannot be read, or that names no `runtime_dependencies`, refuses with `E_PROBE_FAILED`,
+/// because a dependent could hide behind it; so do more than [`MAX_KEGS`] kegs.
+pub fn brew_kegs(runner: &Runner) -> Result<Vec<BrewKeg>, Refusal> {
+    let failed = |why: String| Refusal::new(Code::ProbeFailed, why);
+    let (cellar, caskroom) = brew_roots(runner).map_err(failed)?;
+    let mut kegs = Vec::new();
+    for (root, cask) in [(&cellar, false), (&caskroom, true)] {
+        let shown =
+            |e: std::io::Error| failed(format!("cannot read {}: {}", root.display(), e.kind()));
+        let entries = match std::fs::read_dir(root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(shown(e)),
+        };
+        let mut racks = Vec::new();
+        for e in entries {
+            let e = e.map_err(shown)?;
+            if let (true, Some(n)) = (
+                e.file_type().map_err(shown)?.is_dir(),
+                e.file_name().to_str(),
+            ) && !n.starts_with('.')
+            {
+                racks.push(n.to_string());
+            }
+        }
+        racks.sort();
+        for rack in racks {
+            let versions = rack_versions(root, &rack).map_err(failed)?;
+            let receipts: Vec<PathBuf> = match (cask, versions.is_empty()) {
+                (_, true) => vec![],
+                (true, false) => vec![root.join(&rack).join(".metadata/INSTALL_RECEIPT.json")],
+                (false, false) => versions
+                    .iter()
+                    .map(|v| root.join(&rack).join(v).join("INSTALL_RECEIPT.json"))
+                    .collect(),
+            };
+            for r in receipts {
+                if kegs.len() >= MAX_KEGS {
+                    return Err(failed(format!(
+                        "Homebrew holds more than {MAX_KEGS} kegs and casks; their dependents are not read"
+                    )));
+                }
+                let keg = keg_receipt(&rack, &r, cask).map_err(|why| {
+                    failed(format!(
+                        "{why}; a formula that needs a package could hide behind it. Nothing was changed. Fix: run brew reinstall {}{rack}, then run the command again",
+                        if cask { "--cask " } else { "" }
+                    ))
+                })?;
+                kegs.push(keg);
+            }
+        }
+    }
+    Ok(kegs)
+}
+
+/// A formula receipt lists `runtime_dependencies` as an array; a cask receipt holds an object
+/// whose `formula` array, when present, lists them.
+fn keg_receipt(rack: &str, path: &Path, cask: bool) -> Result<BrewKeg, String> {
+    const LIMIT: u64 = 1 << 20;
+    let shown = path.display().to_string();
+    let bytes = crate::read_fs::read_regular_bounded(
+        path,
+        LIMIT,
+        |e| Refusal::new(Code::IoFailed, format!("cannot read {shown}: {}", e.kind())),
+        || Refusal::new(Code::IoFailed, format!("{shown} is not a regular file")),
     )
+    .map_err(|r| r.detail)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMIT {
+        return Err(format!("{shown} exceeds 1 MiB"));
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| format!("{shown} is not JSON"))?;
+    let deps = v.get("runtime_dependencies");
+    let list = match (cask, deps) {
+        (false, Some(serde_json::Value::Array(a))) => Some(a.as_slice()),
+        (true, Some(serde_json::Value::Object(o))) => match o.get("formula") {
+            None => Some(&[][..]),
+            Some(serde_json::Value::Array(a)) => Some(a.as_slice()),
+            Some(_) => None,
+        },
+        _ => None,
+    };
+    let requires = list
+        .and_then(|l| {
+            l.iter()
+                .map(|d| {
+                    let full = d.get("full_name")?.as_str()?;
+                    Some(full.rsplit('/').next().unwrap_or(full).to_string())
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| format!("{shown} names no runtime_dependencies"))?;
+    Ok(BrewKeg {
+        name: rack.into(),
+        cask,
+        on_request: v
+            .get("installed_on_request")
+            .and_then(serde_json::Value::as_bool),
+        requires,
+    })
 }
 
 /// Uninstalls Homebrew formulae by name in one call (`purge`'s dependencies). Brew checks the
 /// remaining installed formulae against the whole set and refuses the call when one of them
-/// still needs a name: that refusal alone is `E_CONFLICT`. Any other failure is
+/// still needs a name (`Refusing to uninstall`, for one name or several): that refusal alone is
+/// `E_CONFLICT`. Any other failure is
 /// `E_IO_FAILED`. A name that starts with `-` is refused before brew runs.
 pub fn uninstall_formulae(runner: &Runner, names: &[String]) -> Result<(), Refusal> {
     if let Some(n) = names.iter().find(|n| n.starts_with('-') || n.is_empty()) {
@@ -1739,7 +1887,7 @@ pub fn uninstall_formulae(runner: &Runner, names: &[String]) -> Result<(), Refus
     let what = format!("brew uninstall {}", names.join(" "));
     let out = runner.run(&request("brew", &args, &brew_env(), INSTALL_TIMEOUT))?;
     if matches!(out.end, End::Exited(c) if c != 0)
-        && String::from_utf8_lossy(&out.stderr).contains("because it is required by")
+        && String::from_utf8_lossy(&out.stderr).contains("Refusing to uninstall")
     {
         return Err(Refusal::new(
             Code::Conflict,
@@ -1768,9 +1916,8 @@ pub fn uninstall_formulae(runner: &Runner, names: &[String]) -> Result<(), Refus
 }
 
 /// The rolling-update view of one installed package (docs/toolchains.md): the probe, then for
-/// a listed package whether the run may ask the provider for a newer version. Only a
-/// `rolling` declaration of a mise or uv tool is `Rolling`; a held or other policy, a provider
-/// with no rolling path, an installed local build (a mise `ref:` or `path:` version of the
+/// a listed package whether the run may ask the provider for a newer version. Only a mise or uv
+/// tool can be `Rolling`; a provider with no rolling path, an installed local build (a mise `ref:` or `path:` version of the
 /// tool, inside or outside the declared prefix, which the update would not replace and the
 /// manager never removes), an exact mise pin (a declared version the listing contains as it
 /// is, which `mise install` resolves to itself), or a uv tool whose receipt names a git, path,
@@ -1779,7 +1926,7 @@ pub fn uninstall_formulae(runner: &Runner, names: &[String]) -> Result<(), Refus
 /// conflict the update must not deepen.
 pub fn maintain(runner: &Runner, adapter: &str, value: &Value) -> Result<PackageState, Refusal> {
     let pkg = name(value)?;
-    let policy = policy(value)?;
+    update_policy(value)?;
     // The mise probe narrows the listing to the declared prefix; a local build outside it
     // (`go@1.27` declared, `ref:feature` installed) holds the tool too, so the whole listing
     // is examined before the narrowing.
@@ -1798,9 +1945,6 @@ pub fn maintain(runner: &Runner, adapter: &str, value: &Value) -> Result<Package
         return Ok(state);
     };
     let held = |why: String| Ok(PackageState::Held(format!("{versions}, {why}")));
-    if policy != "rolling" {
-        return held(format!("update_policy = {policy}"));
-    }
     if !matches!(adapter, MISE | UV_TOOL) {
         return held(format!(
             "{adapter} has no rolling update path in this build"
@@ -2385,23 +2529,25 @@ mod tests {
     }
 
     #[test]
-    fn an_update_policy_outside_the_known_three_is_a_manifest_error() {
+    fn a_package_has_no_hold_and_a_policy_other_than_rolling_names_the_fix() {
         let v = |p: Option<&str>| {
             let mut t = dfm_model::resolve::Table::new();
+            t.insert("name".into(), Value::String("nuv".into()));
             if let Some(p) = p {
                 t.insert("update_policy".into(), Value::String(p.into()));
             }
             Value::Table(t)
         };
-        for good in ["rolling", "hold", "native-request"] {
-            assert_eq!(policy(&v(Some(good))).unwrap(), good);
+        // Absent rolls; `rolling` is what older manifests carry.
+        for good in [None, Some("rolling")] {
+            assert_eq!(update_policy(&v(good)), Ok(()), "{good:?}");
         }
-        for bad in [Some("rollng"), Some(""), None] {
-            let e = policy(&v(bad)).unwrap_err();
-            assert_eq!(e.code, Code::ManifestInvalid, "{bad:?}");
+        for bad in ["hold", "native-request", "rollng", ""] {
+            let e = update_policy(&v(Some(bad))).unwrap_err();
+            assert_eq!(e.code, Code::ManifestInvalid, "{bad}");
             assert!(
-                e.detail
-                    .ends_with(&format!("not {}", bad.unwrap_or("unset"))),
+                e.detail.contains(&format!("update_policy = {bad:?}"))
+                    && e.detail.ends_with("Fix: delete the update_policy line"),
                 "{}",
                 e.detail
             );

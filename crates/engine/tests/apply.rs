@@ -1952,6 +1952,51 @@ fn recovery_settles_an_interrupted_adopt_file_by_what_is_at_the_path() {
 }
 
 #[test]
+fn recovery_owns_the_link_of_an_adopt_file_that_ended_after_the_rename() {
+    use dfm_model::state::{Recovery, RecoveryOutput};
+    let s = setup();
+    let (_, root) = adopt_file_op(&s);
+    let link = format!("{root}/x");
+    fs::remove_file(s.h.0.join("l")).unwrap();
+    symlink(&link, s.h.0.join("l")).unwrap();
+    s.store
+        .append_journal(&JournalEntry {
+            schema: dfm_model::state::SCHEMA,
+            op_id: format!("{}-1", jid(1)),
+            op: "adopt-file".into(),
+            phase: Phase::Intent,
+            at: "2026-10-10T00:00:00.000000000Z".into(),
+            resource: "core.x".into(),
+            adapter: "git-config/v1".into(),
+            class: Class::Normal,
+            recovery: Some(Recovery {
+                outputs: vec![RecoveryOutput {
+                    path: s.h.0.join("l").to_str().unwrap().into(),
+                    existed_before: true,
+                    expected_sha256: Some(link_fingerprint(&link)),
+                }],
+                snapshot: None,
+            }),
+            token: None,
+            reason: None,
+        })
+        .unwrap();
+    let st = recover_now(&s);
+    assert!(st.open.is_empty(), "{:?}", st.open);
+    assert_eq!(st.closed, [(format!("{}-1", jid(1)), Phase::Done)]);
+    let l = s.store.read_ledger().unwrap();
+    assert_eq!(l.resources.len(), 1, "{l:?}");
+    assert_eq!(l.resources[0].resource, "core.x");
+    let out = &l.resources[0].owned_outputs[0];
+    assert_eq!(out.path, s.h.0.join("l").to_str().unwrap());
+    assert_eq!(
+        out.fingerprint.as_deref(),
+        Some(link_fingerprint(&link).as_str())
+    );
+    assert_eq!(out.mode, 0o777);
+}
+
+#[test]
 fn an_adoption_records_the_link_and_writes_nothing_to_home() {
     let s = setup();
     let p = plan(vec![adopt_op(&s)]);
@@ -4325,6 +4370,70 @@ fn a_leaf_that_changes_just_before_a_primitive_acts_is_refused_and_left_alone() 
     assert!(leftovers(&s.h.0).is_empty());
 }
 
+/// A merge that changes the live file.
+struct ChangingMerge;
+
+impl Generator for ChangingMerge {
+    fn supports(&self, _: &Operation) -> bool {
+        false
+    }
+    fn generate(&self, _: &Operation, _: &GeneratorInputs) -> Result<Vec<u8>, Refusal> {
+        Err(Refusal::new(Code::GeneratorUnavailable, "none"))
+    }
+    fn merges(&self, _: &Operation) -> bool {
+        true
+    }
+    fn merge(&self, op: &Operation, i: &GeneratorInputs) -> Result<Merged, Refusal> {
+        Ok(Merged {
+            bytes: b"{\"a\":2}\n".to_vec(),
+            changed: true,
+            ..Unchanged.merge(op, i)?
+        })
+    }
+}
+
+#[test]
+fn an_unconfirmed_merge_stops_its_run_and_offers_only_resolve_as_failed() {
+    let s = setup();
+    let mut p = merge_plan(&s);
+    let mut later = p.operations[0].clone();
+    later.id = "x@s2".into();
+    later.journal_id = jid(2);
+    p.operations.push(later);
+    let rep = go_with(
+        &s,
+        &p,
+        &ChangingMerge,
+        &none(),
+        &Fail::at("file-after-rename", Inject::Error),
+    );
+    assert_eq!(rep.operations[0].status, Status::Unknown);
+    assert_eq!(rep.stopped.unwrap().code, Code::IoUnconfirmed);
+    assert_eq!(
+        rep.operations[1].status,
+        Status::NotStarted,
+        "a later operation on the unknown path never runs in the same run"
+    );
+    let rep = go(
+        &s,
+        &merge_plan_of(&s, Action::UpdateFile, false),
+        &ChangingMerge,
+        &none(),
+    );
+    assert_eq!(rep.operations[0].status, Status::Blocked);
+    let stopped = rep.stopped.unwrap();
+    assert_eq!(stopped.code, Code::OpInterrupted);
+    assert!(
+        stopped.detail.contains("--as failed") && !stopped.detail.contains("--as done"),
+        "{}",
+        stopped.detail
+    );
+    assert_eq!(
+        fs::read_to_string(s.h.0.join("settings.json")).unwrap(),
+        "{\"a\":2}\n"
+    );
+}
+
 // ---- a merge that crashed with only its intent (A1t) ---------------------------------------
 
 #[test]
@@ -4366,7 +4475,13 @@ fn a_merge_that_crashed_with_only_its_intent_blocks_its_path_until_resolved_fail
     for run in 1..=2 {
         let rep = go(&s, &merge_plan(&s), &Unchanged, &none());
         assert_eq!(rep.operations[0].status, Status::Blocked, "run {run}");
-        assert_eq!(rep.stopped.unwrap().code, Code::OpInterrupted, "run {run}");
+        let stopped = rep.stopped.unwrap();
+        assert_eq!(stopped.code, Code::OpInterrupted, "run {run}");
+        assert!(
+            stopped.detail.contains("--as failed") && !stopped.detail.contains("--as done"),
+            "run {run}: {}",
+            stopped.detail
+        );
         assert_eq!(
             fs::read(s.h.0.join("settings.json")).unwrap(),
             live,
@@ -4381,6 +4496,8 @@ fn a_merge_that_crashed_with_only_its_intent_blocks_its_path_until_resolved_fail
     let id = s.store.read_journal().unwrap()[0].op_id.clone();
     let sy = sys(&s.h);
     let home = Dir::open_home(&sy, &s.h.0).unwrap();
+    let e = dfm_engine::resolve(&s.store, (&sy, &home, s.h.0.as_path()), &id, true).unwrap_err();
+    assert_eq!(e.code, Code::Conflict, "{e}");
     dfm_engine::resolve(&s.store, (&sy, &home, s.h.0.as_path()), &id, false).unwrap();
     let rep = go(&s, &merge_plan(&s), &Unchanged, &none());
     assert_eq!(

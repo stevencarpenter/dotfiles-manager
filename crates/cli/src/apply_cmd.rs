@@ -21,8 +21,7 @@ use dfm_model::display::{visible, visible_for_paste};
 use dfm_model::plan::{Action, Ownership, PackageState, Plan, Scope, Status as PlanStatus};
 use dfm_model::resolve::{ResolvedResource, Table, Value};
 use dfm_model::state::{
-    Approval, BinaryId, DisruptiveApproval, ProfileRef, Receipt, RunResult, SCHEMA, SourceId,
-    Stamp, Status, count_statuses, rfc3339,
+    DisruptiveApproval, Receipt, RunResult, SourceId, Stamp, Status, count_statuses, rfc3339,
 };
 use dfm_model::{Code, Exit, Refusal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -425,7 +424,6 @@ fn probe_with_trials(
             }
             let mut value = Table::new();
             value.insert("name".into(), pkg.name.clone().into());
-            value.insert("update_policy".into(), "rolling".into());
             resources.insert(
                 id.clone(),
                 ResolvedResource {
@@ -728,38 +726,16 @@ pub(crate) fn plan_receipt(
         Scope::Services => "services",
         Scope::Sync => "sync",
     };
+    let op_id = format!("{command}-{}-{}", &digest[..16], std::process::id());
+    let kind = if args.unattended {
+        "unattended"
+    } else {
+        "yes_plan"
+    };
     Receipt {
-        schema: SCHEMA,
-        op_id: format!("{command}-{}-{}", &digest[..16], std::process::id()),
-        command: command.into(),
         update: args.update,
-        started_at: rfc3339(started),
-        finished_at: rfc3339(started),
-        binary: BinaryId {
-            version: plan.binary.version.clone(),
-            commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
-            sha256: plan.binary.sha256.clone(),
-        },
-        profile: ProfileRef {
-            id: stamp.profile,
-            binding_digest: stamp.binding_digest,
-        },
-        machine_id: stamp.machine_id,
-        plan_digest: Some(digest.to_string()),
-        approval: Some(Approval {
-            kind: if args.unattended {
-                "unattended"
-            } else {
-                "yes_plan"
-            }
-            .into(),
-            plan_digest: digest.to_string(),
-            at: rfc3339(started),
-        }),
         sources,
-        approvals: vec![],
-        operations: vec![],
-        result: RunResult::from_operations(&[]),
+        ..Receipt::begin(op_id, command, started, &plan.binary, &stamp).approved(kind, digest)
     }
 }
 

@@ -10,17 +10,7 @@ kind = "package"
 adapter = "homebrew/v1"
 [resources.value]
 name = "atuin"
-update_policy = "rolling"
 downgrade = "forbid"
-
-[[resources]]
-id = "firstmate"
-kind = "application"
-adapter = "firstmate-native/v1"
-[resources.value]
-name = "firstmate"
-update_policy = "native-request"
-completion = "receipt"
 
 # This vault/item is deliberately nonexistent. No validation calls 1Password.
 [[resources]]

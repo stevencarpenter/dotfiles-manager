@@ -15,7 +15,7 @@ A published file or an accepted launcher request is not proof that the program u
 | Tests with `launchctl` and `brew` look-alikes | `crates/cli/tests/services.rs` |
 | Tests with `open`, `ps` and `kill` look-alikes, an app bundle below HOME and a control socket served by the test | `crates/cli/tests/omlx.rs` |
 
-Launchers run through the bounded runner (docs/secrets.md, "How `op` is run"). `firstmate-native/v1` has a catalog entry and no adapter.
+Launchers run through the bounded runner (docs/secrets.md, "How `op` is run").
 
 ## The command
 

@@ -7,11 +7,11 @@ use super::super::cli::one;
 use super::super::{Ctx, bounded, header, read_existing_binding, usage};
 use dfm_engine::{Fail, Probe, Store, now_ns};
 use dfm_model::binding::Binding;
-use dfm_model::plan::file_fingerprint;
+use dfm_model::plan::{Binary, file_fingerprint};
 use dfm_model::state::{
-    Baseline, BaselinePath, BinaryId, Class, JournalEntry, LedgerResource, OperationRecord,
-    OwnedOutput, Phase, ProfileRef, Receipt, Recovery, RecoveryOutput, RunResult, SCHEMA, Stamp,
-    Status, TrialRecord, redact, rfc3339,
+    Baseline, BaselinePath, Class, JournalEntry, LedgerResource, OperationRecord, OwnedOutput,
+    Phase, Receipt, Recovery, RecoveryOutput, RunResult, SCHEMA, Stamp, Status, TrialRecord,
+    redact, rfc3339,
 };
 use dfm_model::{Code, Refusal};
 use std::fs;
@@ -187,29 +187,15 @@ pub fn record_op(ctx: &Ctx, m: &clap::ArgMatches, out: &mut dyn Write) -> Result
             reload: None,
             upgrade: None,
         }];
+        let binary = Binary {
+            version: env!("CARGO_PKG_VERSION").into(),
+            sha256: "0".repeat(64),
+        };
         let receipt = Receipt {
-            schema: SCHEMA,
-            op_id: id.clone(),
-            command: "record-op".into(),
-            update: false,
-            started_at: rfc3339(started),
             finished_at: now()?,
-            binary: BinaryId {
-                version: env!("CARGO_PKG_VERSION").into(),
-                commit: "unknown".into(),
-                sha256: "0".repeat(64),
-            },
-            profile: ProfileRef {
-                id: stamp.profile,
-                binding_digest: stamp.binding_digest,
-            },
-            machine_id: stamp.machine_id,
-            plan_digest: None,
-            approval: None,
-            sources: vec![],
-            approvals: vec![],
             result: RunResult::from_operations(&ops),
             operations: ops,
+            ..Receipt::begin(id.clone(), "record-op", started, &binary, &stamp)
         };
         store.write_receipt(&receipt)?;
         Ok(())

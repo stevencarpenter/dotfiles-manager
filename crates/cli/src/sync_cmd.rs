@@ -10,25 +10,26 @@
 //! the pin is never rewritten.
 
 mod pending_copy;
+mod schedule;
 
 use self::pending_copy::PendingCopy;
+use self::schedule::Schedule;
 use crate::adapters::{checkout, secret, updater};
+use crate::git::{
+    Git, LOCK_FILE, git_ignores, guarded_checkouts, nested_paths, no_sync_sources, overlaps_source,
+    path_str, read_lock, refused_config_key, tracked_status,
+};
 use crate::plan_cmd::{plan_for, plan_with_outputs, render_body};
-use crate::read_fs::read_regular_bounded;
 use crate::source_fs::load_scoped;
 use crate::{
     Ctx, Loaded, apply_cmd, builtin_catalog, canonical_root, cli, paint, require_binding,
     state_cmd, usage,
 };
-use dfm_engine::{
-    Approval as Allowance, Dir, End, Lock as FileLock, ProcRequest, Runner, Store, Sys, now_ns,
-};
+use dfm_engine::{Approval as Allowance, Dir, End, Lock as FileLock, Runner, Store, Sys, now_ns};
 use dfm_model::binding::Binding;
 use dfm_model::digest::sha256_hex;
 use dfm_model::display::{visible, visible_for_paste};
-use dfm_model::lock::{
-    Grants, Lock, LockSource, MAX_BYTES as LOCK_MAX_BYTES, check_identity, trust_command,
-};
+use dfm_model::lock::{Grants, LockSource, check_identity, trust_command};
 use dfm_model::plan::{Action, Blocker, Ownership, Plan, Scope, Status as PlanStatus};
 use dfm_model::resolve::{Resolved, resolve};
 use dfm_model::state::{self, Class, JournalEntry, Phase, Recovery, rfc3339};
@@ -41,35 +42,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-
-const LOCK_FILE: &str = "dotfiles-manager.lock";
-/// The default bound of one external process. A fetch gets the whole bound.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(600);
-/// A git command that touches no network.
-const LOCAL_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_STDOUT: usize = 16 << 20;
-/// Settings every git call carries (docs/sync.md): no hooks, no fsmonitor, objects checked on
-/// fetch, no replacement refs, no line-ending rewrite, and no HTTP redirect: a redirect would
-/// send the request to a host the grant never named, so the fetch fails instead. The same pin
-/// drops every `objects/info/http-alternates` and `objects/info/alternates` entry of a dumb-HTTP
-/// server (git's `is_alternate_allowed`, http-walker.c, admits one only under
-/// `followRedirects=true`), so a server without smart HTTP cannot send the fetch elsewhere.
-const GIT_SETTINGS: [&str; 14] = [
-    "-c",
-    "http.followRedirects=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "transfer.fsckObjects=true",
-    "-c",
-    "core.useReplaceRefs=false",
-    "-c",
-    "core.autocrlf=false",
-    "-c",
-    "core.eol=lf",
-];
 
 pub struct Args {
     apply: apply_cmd::Args,
@@ -123,134 +95,6 @@ fn conflict(d: impl Into<String>) -> Refusal {
 
 fn io_failed(what: &str, e: &std::io::Error) -> Refusal {
     Refusal::new(Code::IoFailed, format!("{what}: {}", e.kind()))
-}
-
-fn path_str(p: &Path) -> Result<&str, Refusal> {
-    p.to_str().ok_or_else(|| {
-        usage(format!(
-            "{} is not a UTF-8 path; sync passes paths to git as text",
-            p.display()
-        ))
-    })
-}
-
-// ---- git ------------------------------------------------------------------------------------
-
-/// Git through the runner: a fixed search path, a manager-owned empty HOME, and the fetch
-/// environment of docs/sync.md. `remote` allows `https` and `ssh` (and `file` in the isolated
-/// build, for the tests' local remotes); `local` allows only the `file` transport, which the
-/// fetches between the staging checkout and the user's checkout use.
-pub(crate) struct Git {
-    runner: Runner,
-    remote: Vec<(String, String)>,
-    local: Vec<(String, String)>,
-}
-
-impl Git {
-    pub(crate) fn new(ctx: &Ctx, sys: &Sys) -> Git {
-        let mut runner = ctx.runner(sys);
-        // A manager-owned empty directory as HOME. `ssh` still reads `~/.ssh` through the
-        // password database (docs/sync.md, "Known limits").
-        runner.home = ctx.platform.cache_dir().join("sync-home");
-        let env = |protocols: &str| {
-            [
-                ("GIT_CONFIG_GLOBAL", "/dev/null"),
-                ("GIT_CONFIG_SYSTEM", "/dev/null"),
-                ("GIT_CONFIG_NOSYSTEM", "1"),
-                ("GIT_TERMINAL_PROMPT", "0"),
-                ("GIT_NO_REPLACE_OBJECTS", "1"),
-                ("GIT_ALLOW_PROTOCOL", protocols),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-        };
-        let remote = if cfg!(feature = "test-isolation") {
-            "https:ssh:file"
-        } else {
-            "https:ssh"
-        };
-        Git {
-            runner,
-            remote: env(remote),
-            local: env("file"),
-        }
-    }
-
-    pub(crate) fn output(
-        &self,
-        local: bool,
-        args: &[&str],
-    ) -> Result<dfm_engine::ProcOutput, Refusal> {
-        let argv: Vec<String> = GIT_SETTINGS
-            .iter()
-            .chain(args.iter())
-            .map(|s| s.to_string())
-            .collect();
-        let (env, timeout) = if local {
-            (&self.local, LOCAL_TIMEOUT)
-        } else {
-            (&self.remote, FETCH_TIMEOUT)
-        };
-        // Git gets its checkout through -C or an explicit path. A local query needs no scratch directory.
-        self.runner.run_in(
-            &ProcRequest {
-                program: "git",
-                args: &argv,
-                env,
-                stdin: None,
-                timeout,
-                max_stdout: MAX_STDOUT,
-            },
-            Path::new("/"),
-        )
-    }
-
-    /// Runs git and returns its trimmed standard output, or a refusal with `code` that names
-    /// `what` and the first line git wrote to standard error (bounded, made visible).
-    pub(crate) fn run(
-        &self,
-        local: bool,
-        code: Code,
-        what: &str,
-        args: &[&str],
-    ) -> Result<String, Refusal> {
-        let out = self.output(local, args)?;
-        if out.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string());
-        }
-        let why = match out.end {
-            End::Exited(n) => format!("git exit {n}"),
-            End::Signaled => "git was killed".into(),
-            End::TimedOut => "git timed out".into(),
-            End::Stopped(r) => return Err(r),
-        };
-        // The first lines git wrote (bounded by the runner), without its hint lines when
-        // anything else was said: a refused merge names the files on the lines after the first.
-        let text = String::from_utf8_lossy(&out.stderr);
-        let lines: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        let said: Vec<&str> = match lines.iter().any(|l| !l.starts_with("hint:")) {
-            true => lines
-                .into_iter()
-                .filter(|l| !l.starts_with("hint:"))
-                .collect(),
-            false => lines,
-        };
-        let said: String = said
-            .iter()
-            .take(4)
-            .map(|l| l.chars().take(200).collect::<String>())
-            .collect::<Vec<_>>()
-            .join(" | ");
-        Err(Refusal::new(
-            code,
-            format!("{what}: {why}: {}", visible(&said)),
-        ))
-    }
 }
 
 // ---- staging --------------------------------------------------------------------------------
@@ -389,64 +233,6 @@ impl Staged {
     }
 }
 
-/// Reads the lock at `root`. The isolated build accepts `file` origins for the tests' local
-/// remotes. A `tree` digest is accepted by the parser and not compared by this build, so a lock
-/// that carries one is refused rather than half-checked.
-/// Whether `root` has no sync lock: no lock file, or a valid one without `[[sources]]`. Any
-/// other lock that [`read_lock`] refuses keeps its refusal.
-fn no_sync_sources(root: &Path) -> bool {
-    match fs::symlink_metadata(root.join(LOCK_FILE)) {
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        Ok(m) => {
-            m.is_file()
-                && m.len() <= LOCK_MAX_BYTES as u64
-                && fs::read(root.join(LOCK_FILE))
-                    .ok()
-                    .and_then(|b| Lock::parse(&b, cfg!(feature = "test-isolation")).ok())
-                    .is_some_and(|l| l.root().is_none())
-        }
-    }
-}
-
-fn read_lock(root: &Path) -> Result<Lock, Refusal> {
-    let bytes = read_regular_bounded(
-        &root.join(LOCK_FILE),
-        LOCK_MAX_BYTES as u64,
-        |e| Refusal::new(Code::ManifestInvalid, format!("{LOCK_FILE}: {}", e.kind())),
-        || {
-            Refusal::new(
-                Code::ManifestInvalid,
-                format!("{LOCK_FILE} is not a regular file"),
-            )
-        },
-    )?;
-    let lock = Lock::parse(&bytes, cfg!(feature = "test-isolation"))?;
-    if lock.root().is_none() {
-        return Err(Refusal::new(
-            Code::ManifestInvalid,
-            format!(
-                "{LOCK_FILE} declares no [[sources]]; sync has nothing to fetch. Fix: declare the root checkout (path = \".\") with its origin and ref"
-            ),
-        ));
-    }
-    // shortcut: the lock's tree digest is not recomputed from the staged checkout; compare it
-    // against a clean export of the pinned commit once update writes locks.
-    if let Some(s) = std::iter::once(lock.root())
-        .flatten()
-        .chain(lock.nested())
-        .find(|s| s.tree.is_some())
-    {
-        return Err(Refusal::new(
-            Code::ManifestInvalid,
-            format!(
-                "{LOCK_FILE}: [[sources]] {} carries a tree digest, which this build does not check; remove the field",
-                s.id
-            ),
-        ));
-    }
-    Ok(lock)
-}
-
 /// Entries a staged copy may hold. A checkout past this is not copied.
 const MAX_COPY_ENTRIES: usize = 1_000_000;
 
@@ -572,54 +358,6 @@ fn check_live(git: &Git, live: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// A configuration key a checkout may carry (docs/sync.md, "Checkout configuration"): what
-/// `git init` and `git clone` write, plus the identity keys. Every fetch names its URL on the
-/// command line, and git matches that argument against the configured remote nicknames before
-/// it treats it as a URL (`[remote "https://host/x"] url = elsewhere` redirects a fetch of
-/// `https://host/x`; a nickname beginning with `/` is the one shape git refuses). So a remote
-/// section is allowed only under a plain nickname, with no `/` and no `:`, which no canonical
-/// origin (`scheme://`) and no staging path (`/...`) can equal. `branch.*` reaches no fetch,
-/// fast-forward or detached checkout.
-fn config_key_allowed(key: &str) -> bool {
-    const PLAIN: [&str; 13] = [
-        "core.repositoryformatversion",
-        "core.filemode",
-        "core.bare",
-        "core.logallrefupdates",
-        "core.ignorecase",
-        "core.precomposeunicode",
-        // `git init` writes it on some file systems; it only picks a link or a plain file.
-        "core.symlinks",
-        "user.name",
-        "user.email",
-        // Notes rewriting runs on `commit --amend` and `rebase` only, never on a fetch or a pull.
-        "notes.rewritemode",
-        "notes.rewriteref",
-        "notes.rewrite.amend",
-        "notes.rewrite.rebase",
-    ];
-    if PLAIN.contains(&key) {
-        return true;
-    }
-    let Some((section, rest)) = key.split_once('.') else {
-        return false;
-    };
-    // The namespace of a tool that writes into .git/config; git itself reads no key there.
-    if section == "worktrunk" {
-        return true;
-    }
-    let Some((nick, name)) = rest.rsplit_once('.') else {
-        return false;
-    };
-    let plain_nick = !nick.contains('/') && !nick.contains(':');
-    // Not branch.<name>.mergeOptions or .rebase: mergeOptions reaches `merge`.
-    match (section, name) {
-        ("remote", "url" | "fetch" | "pushurl") => plain_nick,
-        ("branch", "remote" | "merge" | "vscode-merge-base") => true,
-        _ => false,
-    }
-}
-
 /// Every git command in a checkout loads its `.git/config` (and `.git/config.worktree`, and
 /// whatever `include.path` names), which the scrubbed environment cannot remove. A key there
 /// can send a fetch elsewhere (`url.*.insteadOf`, `remote.*.proxy`, `http.*`), run a command
@@ -647,28 +385,6 @@ fn check_config(git: &Git, live: &str) -> Result<(), Refusal> {
             visible(&shown)
         ))),
     }
-}
-
-/// The first key of a `git config --list --show-origin -z` listing outside
-/// [`config_key_allowed`], with its subsection elided, or `None`. The command-line pins are
-/// skipped. A value is never returned: it may hold a credential.
-pub(crate) fn refused_config_key(listing: &str) -> Option<String> {
-    // `-z`: `<origin>\0<key>\n<value>\0` per entry; a `-c` pin's origin is `command line:`.
-    let mut fields = listing.split('\0');
-    while let (Some(origin), Some(entry)) = (fields.next(), fields.next()) {
-        let key = entry.split('\n').next().unwrap_or(entry);
-        if origin == "command line:" || config_key_allowed(key) {
-            continue;
-        }
-        // A subsection can hold a credential too (`url.https://user:token@host/.insteadOf`).
-        return Some(match (key.split_once('.'), key.rsplit_once('.')) {
-            (Some((section, rest)), Some((_, name))) if rest.contains('.') => {
-                format!("{section}.*.{name}")
-            }
-            _ => key.to_string(),
-        });
-    }
-    None
 }
 
 /// The HEAD commit of the checkout at `dir`, or `None` when there is no checkout there.
@@ -1803,7 +1519,11 @@ struct Printed {
     plan: bool,
     result: bool,
     warnings: Vec<String>,
-    incomplete_upgrade: bool,
+    /// `--strict-upgrade` and an updater reported a problem: `finish` ends the run `diagnosed`.
+    strict_upgrade_failed: bool,
+    /// The upgrade step printed its rows before the run failed (a halted step, or
+    /// `strict_upgrade_failed`), so the warnings still end the output.
+    warnings_after_refusal: bool,
 }
 
 pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
@@ -1831,7 +1551,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     for warning in printed
         .warnings
         .iter()
-        .filter(|_| r.is_ok() || stopped || printed.incomplete_upgrade)
+        .filter(|_| r.is_ok() || stopped || printed.warnings_after_refusal)
     {
         let _ = writeln!(
             out,
@@ -1861,7 +1581,7 @@ fn finish(
         writeln!(out, "  upgrade: {u}").map_err(w)?;
     }
     let result = result.and_then(|()| {
-        if printed.incomplete_upgrade {
+        if printed.strict_upgrade_failed {
             Err(Refusal::new(
                 Code::Diagnosed,
                 "one or more updaters did not complete",
@@ -2414,46 +2134,6 @@ fn declared_checkouts(
         .collect()
 }
 
-/// Whether the git of the source checkout at `root` ignores `rel`
-/// (`git check-ignore -q -- <rel>`, exit 0). Any other answer is not ignored.
-pub(crate) fn git_ignores(git: &Git, root: &Path, rel: &Path) -> bool {
-    let (Some(root), Some(rel)) = (root.to_str(), rel.to_str()) else {
-        return false;
-    };
-    git.output(true, &["-C", root, "check-ignore", "-q", "--", rel])
-        .is_ok_and(|o| o.success())
-}
-
-/// Whether a checkout at `path` would overlap a source checkout in `sources`: at or above one,
-/// or inside one whose git does not ignore it (`ignored(root, rel)`, with the canonical root).
-/// Paths are compared through links ([`real_path`]). The `checkouts` step and the
-/// `git-checkout/v1` plan share this rule (docs/upgrade.md).
-pub(crate) fn overlaps_source(
-    path: &Path,
-    sources: &[PathBuf],
-    ignored: &dyn Fn(&Path, &Path) -> bool,
-) -> bool {
-    let real = real_path(path);
-    sources.iter().any(|s| {
-        let root = real_path(s);
-        root.starts_with(&real)
-            || real
-                .strip_prefix(&root)
-                .is_ok_and(|rel| !ignored(&root, rel))
-    })
-}
-
-/// `p` through links: the nearest ancestor that exists, canonicalized, joined with the
-/// components below it that do not exist yet. A link above a path not yet cloned still counts.
-fn real_path(p: &Path) -> PathBuf {
-    p.ancestors()
-        .find_map(|a| {
-            let rest = p.strip_prefix(a).ok()?;
-            fs::canonicalize(a).ok().map(|c| c.join(rest))
-        })
-        .unwrap_or_else(|| p.to_path_buf())
-}
-
 /// One declared checkout at HOME joined with its path, or the note `<id>: <reason>`.
 fn declared_checkout(
     home: &Path,
@@ -2478,93 +2158,6 @@ fn declared_checkout(
         owner_declared,
         held: d.held,
     })
-}
-
-/// The nested source paths of the lock at `root`, relative to it, for
-/// [`dfm_model::resolve::owner_declared`]. A checkout without a sync lock has none. `None` is a
-/// lock that cannot be read: then no declaration counts as the owner's.
-pub(crate) fn nested_paths(root: &Path) -> Option<Vec<String>> {
-    if no_sync_sources(root) {
-        return Some(Vec::new());
-    }
-    let lock = read_lock(root).ok()?;
-    Some(lock.nested().iter().map(|s| s.path.clone()).collect())
-}
-
-/// The checkouts the tracked-file guard watches (DFM-25, G5): the bound checkout and each nested
-/// source checkout that the published lock declares and that exists.
-pub(crate) fn guarded_checkouts(root: &Path) -> Result<Vec<PathBuf>, Refusal> {
-    let lock = read_lock(root)?;
-    let nested = lock.nested().iter().map(|s| root.join(&s.path));
-    Ok(std::iter::once(root.to_path_buf())
-        .chain(nested.filter(|d| d.join(".git").exists()))
-        .collect())
-}
-
-/// The tracked changes of each checkout: for each path that `git status --porcelain=v1 -z`
-/// lists (untracked files left out), its `XY` code and what it holds now: `file <hash>` (`git
-/// hash-object --no-filters`), `link <target>`, `missing` or `other`. The content is part of
-/// the snapshot because an updater that rewrites an already modified file leaves its status
-/// line as it was. `--no-optional-locks` keeps the index as it is.
-pub(crate) fn tracked_status(
-    git: &Git,
-    dirs: &[PathBuf],
-) -> Result<BTreeMap<String, (String, String)>, Refusal> {
-    let mut seen = BTreeMap::new();
-    for dir in dirs {
-        let d = path_str(dir)?;
-        let a = [
-            "-C",
-            d,
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=no",
-        ];
-        let out = git.run(true, Code::IoFailed, "git status", &a)?;
-        let mut entries = Vec::new();
-        let mut fields = out.split('\0');
-        while let Some(entry) = fields.next() {
-            let Some((xy, path)) = entry.split_at_checked(3) else {
-                continue;
-            };
-            // A rename or a copy carries its old path in the next field.
-            if xy.starts_with(['R', 'C']) {
-                fields.next();
-            }
-            entries.push((path.to_string(), xy[..2].to_string()));
-        }
-        let mut kinds: Vec<String> = Vec::with_capacity(entries.len());
-        let mut files = Vec::new();
-        for (path, _) in &entries {
-            kinds.push(match fs::symlink_metadata(dir.join(path)) {
-                Ok(m) if m.file_type().is_symlink() => match fs::read_link(dir.join(path)) {
-                    Ok(t) => format!("link {}", t.display()),
-                    Err(e) => format!("link unreadable ({})", e.kind()),
-                },
-                Ok(m) if m.is_file() => {
-                    files.push(path.as_str());
-                    String::new()
-                }
-                Ok(_) => "other".into(),
-                Err(_) => "missing".into(),
-            });
-        }
-        if !files.is_empty() {
-            let mut a = vec!["-C", d, "hash-object", "--no-filters", "--"];
-            a.extend(&files);
-            let out = git.run(true, Code::IoFailed, "git hash-object", &a)?;
-            let mut hashes = out.lines();
-            for k in kinds.iter_mut().filter(|k| k.is_empty()) {
-                *k = format!("file {}", hashes.next().unwrap_or_default());
-            }
-        }
-        for ((path, xy), kind) in entries.into_iter().zip(kinds) {
-            seen.insert(dir.join(path).display().to_string(), (xy, kind));
-        }
-    }
-    Ok(seen)
 }
 
 /// Shows declared commands and, on an explicit preview, read-only candidate listings.
@@ -2701,79 +2294,39 @@ fn upgrade(
     writeln!(out, "{}", paint::label(ctx.color, "upgrade:")).map_err(w)?;
     let binary = crate::plan_cmd::binary_identity()?;
     let stamp = state::Stamp::of(binding);
-    let mut receipt = state::Receipt {
-        schema: state::SCHEMA,
-        op_id: format!("upgrade-{started}"),
-        command: "upgrade".into(),
-        update: false,
-        started_at: rfc3339(started),
-        finished_at: rfc3339(started),
-        binary: state::BinaryId {
-            version: binary.version,
-            commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
-            sha256: binary.sha256,
-        },
-        profile: state::ProfileRef {
-            id: stamp.profile,
-            binding_digest: stamp.binding_digest,
-        },
-        machine_id: stamp.machine_id,
-        plan_digest: None,
-        approval: None,
-        sources: vec![],
-        approvals: vec![],
-        result: state::RunResult::from_operations(&[]),
-        operations: Vec::new(),
-    };
-    // The updaters run concurrently where they do not conflict (docs/upgrade.md, "Order"): each
-    // one starts when every earlier declared updater it conflicts with has ended. Worker threads
-    // only run updaters; this thread starts them, reads the tracked-file guard, writes the
-    // receipts and prints the rows, in the order the updaters end.
+    let mut receipt = state::Receipt::begin(
+        format!("upgrade-{started}"),
+        "upgrade",
+        started,
+        &binary,
+        &stamp,
+    );
+    // The updaters run concurrently where `Schedule` lets them. Worker threads only run
+    // updaters; this thread starts them, reads the tracked-file guard, writes the receipts and
+    // prints the rows, in the order the updaters end.
     let n = updaters.len();
-    let mut slots = vec![Slot::Waiting; n];
+    let mut schedule = Schedule::new(&updaters);
     let mut operations: Vec<Option<state::OperationRecord>> = vec![None; n];
     let mut warnings: Vec<Option<String>> = vec![None; n];
     let mut guard = Guard::default();
     // The first error of the step itself (a receipt that cannot be written, failed output). No
     // updater starts after it; the running ones end and are recorded, then the step fails.
     let mut halted: Option<Refusal> = None;
-    // What brew's upgrade touches, once brew said it: an updater that needs none of those
-    // formulae (`updater::brew_formulae`) does not wait for brew.
-    let mut touched: Option<BTreeSet<String>> = None;
     std::thread::scope(|s| {
         let mut ready = std::collections::VecDeque::new();
         // Rows whose guard read failed while brew ran, read again when brew ends.
         let mut parked: Vec<(usize, updater::Row, Duration)> = Vec::new();
-        let mut left = n;
-        while left > 0 {
+        while schedule.left() > 0 {
             let stopped = dfm_engine::signal::requested().is_some();
             // Rows in hand are recorded first: a parked row is read again before an updater
             // that waited for brew to end starts, so that updater is not charged for its change.
-            let dispatch = if ready.is_empty() { n } else { 0 };
-            for i in 0..dispatch {
-                if slots[i] != Slot::Waiting {
-                    continue;
-                }
-                if halted.is_some() {
-                    slots[i] = Slot::Done;
-                    left -= 1;
-                    continue;
-                }
+            let start = if ready.is_empty() {
+                schedule.start(!parked.is_empty())
+            } else {
+                Vec::new()
+            };
+            for i in start {
                 let u = updaters[i];
-                // Not while a row is parked: its read waits for brew, and an updater started now
-                // would share that window.
-                let released = parked.is_empty()
-                    && touched.as_ref().is_some_and(|t| {
-                        updater::brew_formulae(u).is_some_and(|f| f.iter().all(|x| !t.contains(*x)))
-                    });
-                if (0..i).any(|j| {
-                    slots[j] != Slot::Done
-                        && updaters[j].conflicts(u)
-                        && !(released && updaters[j] == Updater::Brew && slots[j] == Slot::Running)
-                }) {
-                    continue;
-                }
-                slots[i] = Slot::Running;
                 // A stopped run starts no more commands: the row is the pending "not started".
                 if stopped {
                     ready.push_back((i, updater::run(u, &env), Duration::ZERO));
@@ -2783,18 +2336,13 @@ fn upgrade(
                 guard.since.insert(i);
                 let (tx, seam, env) = (tx.clone(), dfm_engine::signal::seam(), &env);
                 s.spawn(move || {
-                    seam.adopt();
-                    let clock = Instant::now();
-                    let started_at = updater::now();
-                    let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(&tx, i, u, || {
+                        seam.adopt();
                         updater::run(u, env)
-                    }))
-                    .unwrap_or_else(|_| updater::Row::panicked(u, started_at));
-                    // The receiver lives until every worker of the scope ended.
-                    let _ = tx.send(Msg::Row(i, row, clock.elapsed()));
+                    });
                 });
             }
-            if left == 0 {
+            if schedule.left() == 0 {
                 break;
             }
             let (i, mut row, took) = match ready.pop_front() {
@@ -2805,16 +2353,16 @@ fn upgrade(
                 {
                     Msg::Row(i, row, took) => (i, row, took),
                     Msg::Brew(t) => {
-                        touched = Some(t);
+                        schedule.brew_touches(t);
                         continue;
                     }
                 },
             };
             let u = updaters[i];
             let stopped = dfm_engine::signal::requested().is_some();
-            // A blocked updater ran no command and is not compared. After a stop the runner
-            // starts no command, git included, so nothing is compared.
-            if row.status == state::Status::Blocked || stopped {
+            // A blocked row is compared too: an updater can end blocked after its commands ran.
+            // After a stop the runner starts no command, git included, so nothing is compared.
+            if stopped {
                 guard.since.remove(&i);
             } else {
                 // One more read when the first fails: brew may be replacing git at that moment.
@@ -2826,11 +2374,7 @@ fn upgrade(
                     }
                     // While brew runs, its upgrade of git can break both reads: the row waits
                     // until brew ends and is read again then.
-                    Err(_)
-                        if (0..n).any(|j| {
-                            j != i && updaters[j] == Updater::Brew && slots[j] == Slot::Running
-                        }) =>
-                    {
+                    Err(_) if schedule.brew_runs_beside(i) => {
                         parked.push((i, row, took));
                         continue;
                     }
@@ -2847,8 +2391,7 @@ fn upgrade(
                     }
                 }
             }
-            slots[i] = Slot::Done;
-            left -= 1;
+            schedule.end(i);
             guard.active.remove(&i);
             if u == Updater::Brew {
                 ready.extend(parked.drain(..));
@@ -2919,14 +2462,16 @@ fn upgrade(
             };
             if let Err(e) = record() {
                 halted.get_or_insert(e);
+                schedule.halt();
             }
         }
     });
+    printed.warnings.extend(warnings.into_iter().flatten());
     if let Some(e) = halted {
+        printed.warnings_after_refusal = true;
         return Err(e);
     }
     let operations: Vec<state::OperationRecord> = operations.into_iter().flatten().collect();
-    printed.warnings.extend(warnings.into_iter().flatten());
     // After the loop, so a copy that brew upgraded shows the version brew left. A stopped run
     // starts no more commands.
     let stopped = dfm_engine::signal::requested().is_some();
@@ -2938,7 +2483,10 @@ fn upgrade(
     receipt.operations = operations;
     receipt.finished_at = rfc3339(now_ns()?);
     receipt.result = state::RunResult::from_operations(&receipt.operations);
-    printed.incomplete_upgrade = args.strict_upgrade && receipt.result.exit_code != 0;
+    if args.strict_upgrade && receipt.result.exit_code != 0 {
+        printed.strict_upgrade_failed = true;
+        printed.warnings_after_refusal = true;
+    }
     let name = store.write_receipt(&receipt)?;
     writeln!(out, "receipt: {}", visible(&name)).map_err(w)?;
     let counts: Vec<String> = receipt
@@ -2959,12 +2507,16 @@ enum Msg {
     Brew(BTreeSet<String>),
 }
 
-/// Where one updater of the upgrade step is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    Waiting,
-    Running,
-    Done,
+/// Runs one updater on a worker thread and sends its row. The coordinator waits for one row
+/// per started updater, so every way out of here sends exactly one: `run` returns a row, and a
+/// panic in it becomes a failed one.
+fn work(tx: &mpsc::Sender<Msg>, i: usize, u: Updater, run: impl FnOnce() -> updater::Row) {
+    let clock = Instant::now();
+    let started_at = updater::now();
+    let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|_| updater::Row::panicked(u, started_at));
+    // The receiver lives until every worker of the scope ended.
+    let _ = tx.send(Msg::Row(i, row, clock.elapsed()));
 }
 
 /// The tracked-file guard of concurrent updaters (docs/upgrade.md, "Tracked files"). A change
@@ -3104,31 +2656,6 @@ mod tests {
         assert!(at("ext2").is_ok());
     }
 
-    /// No lock has no nested source; a lock that cannot be read gives `None`, so nothing counts
-    /// as the bound checkout's; a valid lock gives its nested paths.
-    #[test]
-    fn nested_paths_fail_closed_on_an_unreadable_lock() {
-        let root = std::env::temp_dir().join(format!("dfm-sync-lock-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let none = nested_paths(&root);
-        fs::write(root.join(LOCK_FILE), "schema = [").unwrap();
-        let bad = nested_paths(&root);
-        fs::write(
-            root.join(LOCK_FILE),
-            format!(
-                "[[sources]]\nid = \"r\"\nkind = \"git\"\norigin = \"https://github.com/o/d\"\nref = \"refs/heads/main\"\n\n[[sources]]\nid = \"e\"\nkind = \"git\"\norigin = \"https://github.com/o/e\"\nref = \"refs/heads/main\"\ncommit = \"{}\"\npath = \"base/ext\"\n",
-                "a".repeat(40)
-            ),
-        )
-        .unwrap();
-        let good = nested_paths(&root);
-        let _ = fs::remove_dir_all(&root);
-        assert_eq!(none, Some(Vec::new()));
-        assert_eq!(bad, None);
-        assert_eq!(good, Some(vec!["base/ext".to_string()]));
-    }
-
     /// A source checkout's git never ignores a path in these tests.
     fn never(_: &Path, _: &Path) -> bool {
         false
@@ -3171,13 +2698,42 @@ mod tests {
     }
 
     #[test]
-    fn redirects_and_http_alternates_stay_disabled() {
-        // Any value but `true` also disables the dumb-HTTP alternates (is_alternate_allowed).
-        let follow: Vec<&&str> = GIT_SETTINGS
-            .iter()
-            .filter(|s| s.starts_with("http.followRedirects="))
-            .collect();
-        assert_eq!(follow, [&"http.followRedirects=false"]);
+    fn a_worker_sends_one_row_also_when_its_updater_panics() {
+        let rows = |run: Box<dyn FnOnce() -> updater::Row>| {
+            let (tx, rx) = mpsc::channel();
+            work(&tx, 3, Updater::Npm, run);
+            drop(tx);
+            rx.iter()
+                .map(|m| match m {
+                    Msg::Row(i, row, _) => (i, row.updater, row.status, row.notes),
+                    Msg::Brew(_) => panic!("a worker sends no brew plan"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let ran = updater::Row {
+            updater: Updater::Npm,
+            status: state::Status::Current,
+            before: None,
+            after: None,
+            notes: vec!["ran".into()],
+            started_at: String::new(),
+            finished_at: String::new(),
+        };
+        assert_eq!(
+            rows(Box::new(move || ran)),
+            [(
+                3,
+                Updater::Npm,
+                state::Status::Current,
+                vec!["ran".to_string()]
+            )]
+        );
+        let panicked = rows(Box::new(|| panic!("the updater broke")));
+        assert_eq!(panicked.len(), 1);
+        assert_eq!(
+            (panicked[0].0, panicked[0].1, panicked[0].2),
+            (3, Updater::Npm, state::Status::Failed)
+        );
     }
 
     #[test]

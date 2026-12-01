@@ -3,6 +3,7 @@
 
 use super::cli::one;
 use super::{Ctx, bounded, header, usage};
+use dfm_engine::recover::Resolvable;
 use dfm_engine::{Dir, Fail, Finding, Store, Sys, recover, resolve, verify_identity};
 use dfm_model::state::Phase;
 use dfm_model::{Code, Refusal};
@@ -288,7 +289,7 @@ pub fn recover_cmd(ctx: &Ctx, out: &mut dyn Write) -> Result<(), Refusal> {
         Some(first) => Err(Refusal::new(
             Code::OpInterrupted,
             format!(
-                "{} operation(s) stay open: {}. Nothing the machine shows clearly is left unsettled. Check the path, then run `dfm state resolve '{}' --as done|failed`{}",
+                "{} operation(s) stay open: {}. Nothing the machine shows clearly is left unsettled. Check the path, then run `dfm state resolve '{}' {}",
                 s.open.len(),
                 s.open
                     .iter()
@@ -296,10 +297,9 @@ pub fn recover_cmd(ctx: &Ctx, out: &mut dyn Write) -> Result<(), Refusal> {
                     .collect::<Vec<_>>()
                     .join(", "),
                 bounded(&first.id),
-                if s.open.iter().any(|o| o.paths.len() > 1) {
-                    " (an entry with more than one path cannot be resolved as done)"
-                } else {
-                    ""
+                match first.resolvable {
+                    Resolvable::FailedOnly(why) => format!("--as failed` ({why})"),
+                    Resolvable::DoneOrFailed => "--as done|failed`".to_string(),
                 }
             ),
         )),

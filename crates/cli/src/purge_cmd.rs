@@ -6,23 +6,29 @@
 //! removes what its observation window saw `created` below HOME, and prints the rest as
 //! `retained:`.
 
-use crate::adapters::package::{self, HOMEBREW, MISE};
+mod item;
+mod rules;
+
+use crate::adapters::package::{self, HOMEBREW};
 use crate::adopt_cmd::overlaps;
 use crate::apply_cmd::{is_digest, label, stale};
 use crate::trial_cmd::window::{self, Watch};
 use crate::{Ctx, cli, paint, read_existing_binding, state_cmd, usage};
 use dfm_engine::fsys::{Dir, Peek, Sys};
 use dfm_engine::{Runner, Store, now_ns, signal};
+use dfm_model::binding::Binding;
 use dfm_model::digest::sha256_hex;
 use dfm_model::display::{bounded_visible, visible};
 use dfm_model::fold::{eq as same_path, fold};
 use dfm_model::plan::{Binary, file_fingerprint};
 use dfm_model::state::{
-    Approval, BaselinePath, BinaryId, Class, InodeFence, JournalEntry, MAX_BYTES, OperationRecord,
-    Phase, ProfileRef, Receipt, Recovery, RecoveryOutput, RunResult, SCHEMA, Stamp, Status,
-    TrialRecord, TrialScript, WindowEntry, count_statuses, rfc3339,
+    BaselinePath, Class, InodeFence, JournalEntry, MAX_BYTES, OperationRecord, Phase, Receipt,
+    Recovery, RecoveryOutput, RunResult, SCHEMA, Stamp, Status, TrialRecord, TrialScript,
+    WindowEntry, count_statuses, rfc3339,
 };
 use dfm_model::{Code, Exit, Refusal};
+use item::PackageItem;
+use rules::PackageRule;
 use serde_json::json;
 use std::fs;
 use std::io::Write;
@@ -75,10 +81,27 @@ pub fn parse_args(m: &clap::ArgMatches) -> Result<Args, Refusal> {
 
 /// What purge does with one item: change it, find nothing to do, or keep it for a reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
+enum Step<K = String> {
     Do,
     Absent,
-    Keep(String),
+    Keep(K),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PackageKeep {
+    Retained(String),
+    SeveralVersions,
+    InexactVersion,
+}
+
+impl std::fmt::Display for PackageKeep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Retained(why) => why,
+            Self::SeveralVersions => "several versions are installed and none is only the trial's",
+            Self::InexactVersion => "the provider supplied no exact removable version",
+        })
+    }
 }
 
 /// A recorded path as it is now.
@@ -122,11 +145,11 @@ struct Decision {
     stamp: Stamp,
 }
 
-fn step_json(s: &Step) -> serde_json::Value {
+fn step_json<K: std::fmt::Display>(s: &Step<K>) -> serde_json::Value {
     match s {
         Step::Do => json!("do"),
         Step::Absent => json!("absent"),
-        Step::Keep(why) => json!({ "keep": why }),
+        Step::Keep(why) => json!({ "keep": why.to_string() }),
     }
 }
 
@@ -157,6 +180,33 @@ impl Decision {
         serde_json::to_vec(&doc)
             .map(|b| sha256_hex(&b))
             .map_err(|e| Refusal::new(Code::IoFailed, format!("cannot digest the purge: {e}")))
+    }
+
+    fn version_blocked(&self) -> Option<Refusal> {
+        let (adapter, item) = self.package.as_ref()?;
+        let (
+            Step::Keep(why @ (PackageKeep::SeveralVersions | PackageKeep::InexactVersion)),
+            Some(e),
+        ) = (item.step(), item.evidence())
+        else {
+            return None;
+        };
+        let fix = match package::uninstall_command(adapter, &e.selector, &e.installed) {
+            Some(c) => format!("run {c}"),
+            None => format!("uninstall {} with {adapter} by hand", visible(item.name())),
+        };
+        Some(Refusal::new(
+            Code::Conflict,
+            format!(
+                "trial {id} cannot end: {} {}: {} (trial version {}; installed: {}). Nothing was changed. Fix: {fix}, then run dfm purge {id} again. To keep the tool, adopt the trial instead",
+                adapter,
+                visible(item.name()),
+                visible(&why.to_string()),
+                visible(&e.version),
+                visible(&e.installed.join(", ")),
+                id = self.trial_id,
+            ),
+        ))
     }
 
     fn print(&self, out: &mut dyn Write, digest: &str) -> std::io::Result<()> {
@@ -215,131 +265,11 @@ impl Decision {
     }
 }
 
-fn line(out: &mut dyn Write, what: &str, s: &Step) -> std::io::Result<()> {
+fn line<K: std::fmt::Display>(out: &mut dyn Write, what: &str, s: &Step<K>) -> std::io::Result<()> {
     match s {
         Step::Do => writeln!(out, "action: {what}"),
         Step::Absent => writeln!(out, "nothing: {what} (already absent)"),
-        Step::Keep(why) => writeln!(out, "keep: {what}: {}", visible(why)),
-    }
-}
-
-/// Whether two recorded names can share an install: brew treats `atuin` and
-/// `homebrew/core/atuin` as one formula, and two mise trials of one tool (`node`, `node@22`,
-/// `node@22.1`) can use the same installed version, so mise compares the tool alone.
-fn same_package(adapter: &str, a: &str, b: &str) -> bool {
-    match adapter {
-        HOMEBREW => package::brewfile_names(a).0 == package::brewfile_names(b).0,
-        MISE => package::tool_and_version(a).0 == package::tool_and_version(b).0,
-        _ => a == b,
-    }
-}
-
-/// The version the successful trial installed and every matching version observed for this plan.
-struct VersionEvidence {
-    selector: String,
-    version: String,
-    installed: Vec<String>,
-}
-
-struct PackageItem {
-    name: String,
-    step: Step,
-    evidence: Option<VersionEvidence>,
-}
-
-impl PackageItem {
-    fn keep(name: &str, why: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            step: Step::Keep(why.into()),
-            evidence: None,
-        }
-    }
-
-    fn probe(
-        runner: &Runner,
-        adapter: &str,
-        name: &str,
-        selector: &str,
-        version: &str,
-    ) -> Result<Self, Refusal> {
-        let installed = package::trial_versions(runner, adapter, selector)?;
-        let step = if installed.is_empty() {
-            Step::Absent
-        } else if !package::removable_trial_version(adapter, version) {
-            Step::Keep("the provider supplied no exact removable version".into())
-        } else if !installed.iter().any(|v| v == version) {
-            Step::Keep("the trial's exact installed version is gone".into())
-        } else if adapter == HOMEBREW && installed.len() != 1 {
-            Step::Keep("Homebrew has other installed versions".into())
-        } else {
-            Step::Do
-        };
-        Ok(Self {
-            name: name.into(),
-            step,
-            evidence: Some(VersionEvidence {
-                selector: selector.into(),
-                version: version.into(),
-                installed,
-            }),
-        })
-    }
-
-    fn json(&self) -> serde_json::Value {
-        json!({"name": self.name, "step": step_json(&self.step), "versions": self.evidence.as_ref().map(|v| json!({"selector": v.selector, "trial_version": v.version, "installed": v.installed}))})
-    }
-
-    fn print(&self, out: &mut dyn Write, action: &str) -> std::io::Result<()> {
-        let mut what = format!("{action} {}", visible(&self.name));
-        if let Some(e) = &self.evidence {
-            what.push_str(&format!(
-                " (trial version {}; installed: {})",
-                visible(&e.version),
-                visible(&e.installed.join(", "))
-            ));
-        }
-        line(out, &what, &self.step)
-    }
-
-    fn check_before(&self, runner: &Runner, adapter: &str) -> Result<&VersionEvidence, Refusal> {
-        let e = self
-            .evidence
-            .as_ref()
-            .ok_or_else(|| Refusal::new(Code::StateInvalid, "uninstall lacks verified versions"))?;
-        if package::trial_versions(runner, adapter, &e.selector)? != e.installed {
-            return Err(Refusal::new(
-                Code::PlanStale,
-                format!(
-                    "the installed versions of {} changed after approval",
-                    self.name
-                ),
-            ));
-        }
-        Ok(e)
-    }
-
-    fn check_after(&self, runner: &Runner, adapter: &str) -> Result<(), Refusal> {
-        let e = self
-            .evidence
-            .as_ref()
-            .ok_or_else(|| Refusal::new(Code::StateInvalid, "uninstall lacks verified versions"))?;
-        let remaining: Vec<_> = e
-            .installed
-            .iter()
-            .filter(|v| **v != e.version)
-            .cloned()
-            .collect();
-        if package::trial_versions(runner, adapter, &e.selector)? != remaining {
-            return Err(Refusal::new(
-                Code::IoFailed,
-                format!(
-                    "postcondition failed: {} has unexpected versions after uninstall",
-                    self.name
-                ),
-            ));
-        }
-        Ok(())
+        Step::Keep(why) => writeln!(out, "keep: {what}: {}", visible(&why.to_string())),
     }
 }
 
@@ -1286,6 +1216,315 @@ fn trial_record(store: &Store, name: &str) -> Result<TrialRecord, Refusal> {
     Ok(t)
 }
 
+/// What a decision reads besides the store.
+struct Facts<'a> {
+    ctx: &'a Ctx,
+    trial: &'a str,
+    binding: &'a Binding,
+    binary: &'a Binary,
+    stamp: &'a Stamp,
+    runner: &'a Runner,
+    sys: Sys,
+    home: &'a Path,
+}
+
+fn stop() -> Result<(), Refusal> {
+    signal::requested().map_or(Ok(()), Err)
+}
+
+/// Reads the record, the other trials, the providers and the paths, and applies the rules.
+fn decide(f: &Facts<'_>, store: &Store) -> Result<(TrialRecord, Decision), Refusal> {
+    let (binding, runner, sys) = (f.binding, f.runner, &f.sys);
+    let t = trial_record(store, f.trial)?;
+    // A record written for another profile or machine is no authority to remove anything here.
+    if !t.binding.matches(binding) {
+        return Err(Refusal::new(
+            Code::IdentityMismatch,
+            format!(
+                "trials/{}.json belongs to {} as {}, not {} as {}. Nothing was changed",
+                t.trial_id,
+                t.binding.profile,
+                t.binding.machine_id,
+                binding.profile(),
+                binding.machine_id()
+            ),
+        ));
+    }
+    // Another trial's record that cannot be read could name the same package or path, so
+    // nothing is decided without it.
+    let mut others = Vec::new();
+    let loaded = store.load();
+    for (n, r) in loaded.trials {
+        match r {
+            Ok(o) if o.is_active() && o.trial_id != t.trial_id => others.push(o),
+            Ok(_) => {}
+            Err(e) => {
+                return Err(Refusal::new(
+                    Code::StateInvalid,
+                    format!(
+                        "trials/{n} cannot be read ({}); it may share this trial's package or paths. Nothing was changed. Fix: repair or remove that record",
+                        e.detail
+                    ),
+                ));
+            }
+        }
+    }
+    let other_paths = other_paths(&others);
+    let other_seen = rules::other_seen(&others);
+    let receipts: Vec<&Receipt> = loaded
+        .receipts
+        .iter()
+        .filter_map(|(_, r)| r.as_ref().ok())
+        .collect();
+    let mut deps = Vec::new();
+    let package = match &t.package {
+        None => None,
+        Some(p) => {
+            // A failed load refuses the purge: a declaration it hides would reinstall the package.
+            let declared = declared(f.ctx)?;
+            let verified = rules::confirmed(&t, p, &receipts)?;
+            let mut item = match rules::package_rule(&t, p, &others, &declared, verified)? {
+                PackageRule::Keep(why) => PackageItem::keep(&p.name, why),
+                PackageRule::Probe(fresh) => {
+                    PackageItem::probe(runner, &p.adapter, &p.name, fresh)?
+                }
+            };
+            let mut kegs = None;
+            if let Some(name) = item.formula().map(str::to_string) {
+                let formula = rules::Formula {
+                    name: &name,
+                    removable: *item.step() == Step::Do,
+                    dependency: false,
+                };
+                let kegs = kegs.insert(package::brew_kegs(runner)?);
+                if let [Some(why)] = &rules::brew_keep(&[formula], &[], kegs)[..] {
+                    item.retain(why.clone());
+                }
+            }
+            for d in p.install.iter().flat_map(|i| &i.dependencies) {
+                stop()?;
+                deps.push(
+                    match rules::dependency_rule(item.step(), d, &others, &declared, verified) {
+                        PackageRule::Keep(why) => PackageItem::keep(d, why),
+                        PackageRule::Probe(fresh) => {
+                            PackageItem::probe(runner, HOMEBREW, d, fresh)?
+                        }
+                    },
+                );
+            }
+            let names: Vec<(usize, String)> = deps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| Some((i, d.formula()?.to_string())))
+                .collect();
+            if !names.is_empty() {
+                let kegs = match kegs {
+                    Some(k) => k,
+                    None => package::brew_kegs(runner)?,
+                };
+                let formulae: Vec<rules::Formula<'_>> = names
+                    .iter()
+                    .map(|(i, n)| rules::Formula {
+                        name: n,
+                        removable: *deps[*i].step() == Step::Do,
+                        dependency: true,
+                    })
+                    .collect();
+                let removed: Vec<(&str, bool)> = item.rack().into_iter().collect();
+                let keep = rules::brew_keep(&formulae, &removed, &kegs);
+                for ((i, _), why) in names.iter().zip(keep) {
+                    if let Some(why) = why {
+                        deps[*i].retain(why);
+                    }
+                }
+            }
+            Some((p.adapter.clone(), item))
+        }
+    };
+    // Paths a module owns are never removed, even if the trial saw them absent.
+    let owned: Vec<String> = store
+        .read_ledger()?
+        .resources
+        .iter()
+        .flat_map(|r| r.owned_outputs.iter().map(|o| o.path.clone()))
+        .collect();
+    let mut paths: Vec<PathItem> = t
+        .baseline
+        .paths
+        .iter()
+        .chain(&t.baseline.data)
+        .map(|b| path_item(b, &owned, &other_paths, &other_seen, sys, f.home, None))
+        .collect();
+    // A script could move a pre-existing file into a baseline path the window does not
+    // watch (`~/Library/Caches/<tool>`), so a script trial's baseline candidates pass the
+    // same inode fence as its window candidates, now and again just before removal.
+    if let Some(s) = &t.script {
+        for i in paths.iter_mut().filter(|i| i.step == Step::Do) {
+            match fence_keep(Path::new(&i.path), s.fence) {
+                Some(why) => i.step = Step::Keep(why),
+                None => i.fence = s.fence,
+            }
+        }
+    }
+    let mut no_trees = t
+        .unknown
+        .iter()
+        .any(|u| u == window::WINDOW_TRUNCATED)
+        .then_some(TRUNCATED_WHY);
+    let (mut retained, mut vouched) = (Vec::new(), Vec::new());
+    if let Some(s) = &t.script {
+        let entries = s.window.as_deref().unwrap_or_default();
+        if s.window.is_none() {
+            retained.push((
+                String::new(),
+                "window candidates (the after-observation was not recorded; ownership is unknown)"
+                    .into(),
+            ));
+        }
+        // The trees the trial's sandbox protected that `check_claim` does not cover.
+        let (root, _) = crate::canonical_root(binding, None)?;
+        let protected = protected_trees(
+            crate::git::guarded_checkouts(&root)?,
+            std::env::current_exe().ok(),
+        );
+        let skip: Vec<&str> = paths.iter().map(|p| p.path.as_str()).collect();
+        if entries.iter().any(inexact) {
+            no_trees = no_trees.or(Some(INEXACT_WHY));
+        }
+        let (items, r, v) = script_items(
+            s,
+            entries,
+            no_trees,
+            &skip,
+            &protected,
+            &owned,
+            &other_paths,
+            &other_seen,
+            store,
+            sys,
+            f.home,
+        );
+        retained.extend(r);
+        vouched = v;
+        paths.extend(items);
+        // The trial's own baseline candidates too: an inexact link may point at one, and a
+        // run that never started explains none of them.
+        if let Some(why) = rules::keep_all_why(&t, s) {
+            rules::retain_candidates(&mut paths, &mut retained, why);
+        }
+    }
+    // Any trial's candidates, package trials included.
+    for why in rules::others_keep_all_why(&others) {
+        rules::retain_candidates(&mut paths, &mut retained, &why);
+    }
+    // A retained path is never removed, whichever list named it: a baseline item for a
+    // path a window rule retains (a LaunchAgents plist given as `--config`) goes.
+    paths.retain(|i| i.step != Step::Do || !retained.iter().any(|(r, _)| same_path(r, &i.path)));
+    // After the merge, so a kept baseline path also holds a created directory.
+    // Holding a directory withdraws its vouch for a link into it, and keeping that link can
+    // hold another item, as can a held link; so repeat until neither changes. Each round
+    // that continues holds or keeps one more item, so the loop ends.
+    loop {
+        let h = hold(&mut paths, &retained);
+        let more = !h.is_empty();
+        retained.extend(h);
+        if !unvouch(&mut paths, &vouched) && !more {
+            break;
+        }
+    }
+    let mut held = Vec::new();
+    // A cut window may omit what any directory holds, a baseline one included, and a link
+    // with an inexact name cannot be followed to the directory it holds; a directory goes
+    // as a tree: none is removed. That withdraws each one's vouch for a link; no directory
+    // is left for a kept link to hold, so one `unvouch` is enough.
+    if let Some(why) = no_trees {
+        paths.retain(|i| {
+            let dir = matches!((&i.now, &i.step), (Now::Dir(..), Step::Do));
+            if dir {
+                held.push(format!("{} ({why})", visible(&i.path)));
+            }
+            !dir
+        });
+        unvouch(&mut paths, &vouched);
+    }
+    let mut retained: Vec<String> = retained.into_iter().map(|(_, l)| l).collect();
+    retained.extend(held);
+    let d = Decision {
+        trial_id: t.trial_id.clone(),
+        tool: t.tool.clone(),
+        package,
+        deps,
+        paths,
+        retained,
+        unknown: t.unknown.clone(),
+        script: t.script.as_ref().map(|s| s.url.clone()),
+        interrupted: t.script.as_ref().is_some_and(|s| s.window.is_none()),
+        binary: f.binary.clone(),
+        stamp: f.stamp.clone(),
+    };
+    Ok((t, d))
+}
+
+/// The packages the modules of the bound profile declare.
+fn declared(ctx: &Ctx) -> Result<Vec<rules::Declared>, Refusal> {
+    let loaded = crate::load_resolved_any_machine(ctx, None)?;
+    Ok(loaded
+        .resolved
+        .resources
+        .values()
+        .filter(|r| r.kind == "package")
+        .filter_map(|r| {
+            Some(rules::Declared {
+                id: r.id.clone(),
+                module: r.module.clone(),
+                adapter: r.adapter.clone(),
+                name: r.value.get("name")?.as_str()?.to_string(),
+            })
+        })
+        .collect())
+}
+
+/// What other active trials record: their baseline paths, what their windows created, and what
+/// their links point at, as recorded and as they point now. Purging this trial must not leave
+/// another trial's link dangling.
+fn other_paths(others: &[TrialRecord]) -> Vec<(String, String)> {
+    others
+        .iter()
+        .flat_map(|o| {
+            let created = o
+                .script
+                .iter()
+                .flat_map(|s| s.window.iter().flatten())
+                .filter(|e| e.change == "created")
+                .map(|e| e.path.clone());
+            let targets: Vec<String> = o
+                .script
+                .iter()
+                .flat_map(|s| s.window.iter().flatten())
+                .flat_map(|e| {
+                    let link = Path::new(&e.path);
+                    let dir = link.parent().unwrap_or(link);
+                    let live = fs::read_link(link).ok();
+                    let recorded = e.target.as_deref().map(PathBuf::from);
+                    recorded.into_iter().chain(live).flat_map(move |t| {
+                        let to = dir.join(t);
+                        let r = resolved(&to).to_string_lossy().into_owned();
+                        [lexical(&to).to_string_lossy().into_owned(), r]
+                    })
+                })
+                .collect();
+            o.baseline
+                .paths
+                .iter()
+                .chain(&o.baseline.data)
+                .map(|b| b.path.clone())
+                .chain(created)
+                .chain(targets)
+                .map(|p| (o.trial_id.clone(), p))
+        })
+        .collect()
+}
+
 pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     let w =
         |e: std::io::Error| Refusal::new(Code::IoFailed, format!("output failed: {}", e.kind()));
@@ -1298,404 +1537,25 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     let binary = crate::plan_cmd::binary_identity()?;
     let stamp = Stamp::of(&binding);
     signal::install()?;
-    let stop = || signal::requested().map_or(Ok(()), Err);
     let (layout, sys) = (ctx.layout(), ctx.sys()?);
     let runner = ctx.runner(&sys);
     let fail = state_cmd::fail_from_env()?;
 
-    let decide = |store: &Store| -> Result<(TrialRecord, Decision), Refusal> {
-        let t = trial_record(store, &args.trial)?;
-        // A record written for another profile or machine is no authority to remove anything here.
-        if !t.binding.matches(&binding) {
-            return Err(Refusal::new(
-                Code::IdentityMismatch,
-                format!(
-                    "trials/{}.json belongs to {} as {}, not {} as {}. Nothing was changed",
-                    t.trial_id,
-                    t.binding.profile,
-                    t.binding.machine_id,
-                    binding.profile(),
-                    binding.machine_id()
-                ),
-            ));
-        }
-        // Another trial's record that cannot be read could name the same package or path, so
-        // nothing is decided without it.
-        let mut others = Vec::new();
-        let loaded = store.load();
-        for (n, r) in loaded.trials {
-            match r {
-                Ok(o) if o.is_active() && o.trial_id != t.trial_id => others.push(o),
-                Ok(_) => {}
-                Err(e) => {
-                    return Err(Refusal::new(
-                        Code::StateInvalid,
-                        format!(
-                            "trials/{n} cannot be read ({}); it may share this trial's package or paths. Nothing was changed. Fix: repair or remove that record",
-                            e.detail
-                        ),
-                    ));
-                }
-            }
-        }
-        let other_paths: Vec<(String, String)> = others
-            .iter()
-            .flat_map(|o| {
-                let created = o
-                    .script
-                    .iter()
-                    .flat_map(|s| s.window.iter().flatten())
-                    .filter(|e| e.change == "created")
-                    .map(|e| e.path.clone());
-                // What that trial's links point at, as recorded and as they point now: purging
-                // this trial must not leave another trial's link dangling.
-                let targets: Vec<String> = o
-                    .script
-                    .iter()
-                    .flat_map(|s| s.window.iter().flatten())
-                    .flat_map(|e| {
-                        let link = Path::new(&e.path);
-                        let dir = link.parent().unwrap_or(link);
-                        let live = fs::read_link(link).ok();
-                        let recorded = e.target.as_deref().map(PathBuf::from);
-                        recorded.into_iter().chain(live).flat_map(move |t| {
-                            let to = dir.join(t);
-                            let r = resolved(&to).to_string_lossy().into_owned();
-                            [lexical(&to).to_string_lossy().into_owned(), r]
-                        })
-                    })
-                    .collect();
-                o.baseline
-                    .paths
-                    .iter()
-                    .chain(&o.baseline.data)
-                    .map(|b| b.path.clone())
-                    .chain(created)
-                    .chain(targets)
-                    .map(|p| (o.trial_id.clone(), p))
-            })
-            .collect();
-        // What another active script trial changed is never removed: the paths its window
-        // names (`true`: they match in both directions), or, for a run that did not finish
-        // (what it touched is unknown), every path in its `before`. A truncated window may
-        // omit a change, so its `before` counts too.
-        let other_seen: Vec<Seen> = others
-            .iter()
-            .flat_map(|o| {
-                let truncated = o.unknown.iter().any(|u| u == window::WINDOW_TRUNCATED);
-                o.script.iter().flat_map(move |s| {
-                    let window = s.window.iter().flatten().map(|e| (&e.path, true));
-                    let before = (s.window.is_none() || truncated)
-                        .then(|| s.before.iter().map(|b| (&b.path, false)))
-                        .into_iter()
-                        .flatten();
-                    let paths: Vec<(&String, bool)> = window.chain(before).collect();
-                    paths
-                        .into_iter()
-                        .map(move |(p, w)| (o.trial_id.clone(), p.clone(), w))
-                })
-            })
-            .collect();
-        let used_by = |adapter: &str, name: &str| {
-            others
-                .iter()
-                .find(|o| {
-                    o.package.as_ref().is_some_and(|p| {
-                        p.adapter == adapter
-                            && (same_package(adapter, &p.name, name)
-                                || p.install.as_ref().is_some_and(|i| {
-                                    i.dependencies
-                                        .iter()
-                                        .any(|d| same_package(adapter, d, name))
-                                }))
-                    })
-                })
-                .map(|o| o.trial_id.clone())
-        };
-        let mut deps = Vec::new();
-        let package = match &t.package {
-            None => None,
-            Some(p) => {
-                let install = p.install.as_ref();
-                let verified = match install.and_then(|i| i.verified.as_ref().map(|v| (i, v))) {
-                    Some((i, versions)) => {
-                        let digest = versions.fingerprint()?;
-                        let confirmed = loaded
-                            .receipts
-                            .iter()
-                            .filter_map(|(_, r)| r.as_ref().ok())
-                            .any(|r| {
-                                r.op_id == i.op_id
-                                    && r.command == "trial"
-                                    && r.stamp() == t.binding
-                                    && r.result.exit_code == 0
-                                    && r.operations.iter().any(|o| {
-                                        o.id == i.op_id
-                                            && o.adapter == p.adapter
-                                            && o.resource == t.trial_id
-                                            && o.status == Status::Updated
-                                            && o.after.as_ref() == Some(&digest)
-                                    })
-                            });
-                        confirmed.then_some(versions)
-                    }
-                    None => None,
-                };
-                let item = if t.baseline.tool_preexisting || install.is_none() {
-                    PackageItem::keep(
-                        &p.name,
-                        format!(
-                            "existed before the trial ({})",
-                            t.baseline.owners.join("; ")
-                        ),
-                    )
-                } else if let Some(o) = used_by(&p.adapter, &p.name) {
-                    PackageItem::keep(&p.name, format!("trial {o} also uses it"))
-                } else if let Some(v) = verified {
-                    if !same_package(&p.adapter, &v.selector, &p.name) {
-                        return Err(Refusal::new(
-                            Code::StateInvalid,
-                            "the verified install belongs to a different trial package",
-                        ));
-                    }
-                    PackageItem::probe(&runner, &p.adapter, &p.name, &v.selector, &v.version)?
-                } else {
-                    PackageItem::keep(
-                        &p.name,
-                        "no verified install versions and successful trial receipt",
-                    )
-                };
-                if let Some(i) = install {
-                    for d in &i.dependencies {
-                        stop()?;
-                        let dep = if !matches!(item.step, Step::Do | Step::Absent) {
-                            PackageItem::keep(d, "the trial package is retained")
-                        } else if let Some(o) = used_by(HOMEBREW, d) {
-                            PackageItem::keep(d, format!("trial {o} also uses it"))
-                        } else if let Some(v) = verified.and_then(|v| v.dependencies.get(d)) {
-                            PackageItem::probe(
-                                &runner,
-                                HOMEBREW,
-                                d,
-                                &format!("homebrew/core/{d}"),
-                                v,
-                            )?
-                        } else {
-                            PackageItem::keep(d, "no verified dependency version")
-                        };
-                        deps.push(dep);
-                    }
-                }
-                Some((p.adapter.clone(), item))
-            }
-        };
-        // Paths a module owns are never removed, even if the trial saw them absent.
-        let owned: Vec<String> = store
-            .read_ledger()?
-            .resources
-            .iter()
-            .flat_map(|r| r.owned_outputs.iter().map(|o| o.path.clone()))
-            .collect();
-        let mut paths: Vec<PathItem> = t
-            .baseline
-            .paths
-            .iter()
-            .chain(&t.baseline.data)
-            .map(|b| {
-                path_item(
-                    b,
-                    &owned,
-                    &other_paths,
-                    &other_seen,
-                    &sys,
-                    &layout.home,
-                    None,
-                )
-            })
-            .collect();
-        // A script could move a pre-existing file into a baseline path the window does not
-        // watch (`~/Library/Caches/<tool>`), so a script trial's baseline candidates pass the
-        // same inode fence as its window candidates, now and again just before removal.
-        if let Some(s) = &t.script {
-            for i in paths.iter_mut().filter(|i| i.step == Step::Do) {
-                match fence_keep(Path::new(&i.path), s.fence) {
-                    Some(why) => i.step = Step::Keep(why),
-                    None => i.fence = s.fence,
-                }
-            }
-        }
-        // Another active trial with an inexact name in its window may hold a link this
-        // purge cannot read back, pointing at any of this trial's candidates.
-        let other_inexact = others.iter().find(|o| {
-            o.script
-                .iter()
-                .flat_map(|s| s.window.iter().flatten())
-                .any(inexact)
-        });
-        let other_why = other_inexact.map(|o| {
-            format!(
-                "script trial {} has a link name that cannot be read back; nothing the trial created is removed",
-                o.trial_id
-            )
-        });
-        let mut no_trees = t
-            .unknown
-            .iter()
-            .any(|u| u == window::WINDOW_TRUNCATED)
-            .then_some(TRUNCATED_WHY);
-        let (mut retained, mut vouched) = (Vec::new(), Vec::new());
-        if let Some(s) = &t.script {
-            let entries = s.window.as_deref().unwrap_or_default();
-            if s.window.is_none() {
-                retained.push((String::new(), "window candidates (the after-observation was not recorded; ownership is unknown)".into()));
-            }
-            // The trees the trial's sandbox protected that `check_claim` does not cover.
-            let (root, _) = crate::canonical_root(&binding, None)?;
-            let protected = protected_trees(
-                crate::sync_cmd::guarded_checkouts(&root)?,
-                std::env::current_exe().ok(),
-            );
-            let skip: Vec<&str> = paths.iter().map(|p| p.path.as_str()).collect();
-            if entries.iter().any(inexact) {
-                no_trees = no_trees.or(Some(INEXACT_WHY));
-            }
-            let (items, r, v) = script_items(
-                s,
-                entries,
-                no_trees,
-                &skip,
-                &protected,
-                &owned,
-                &other_paths,
-                &other_seen,
-                store,
-                &sys,
-                &layout.home,
-            );
-            retained.extend(r);
-            vouched = v;
-            // No window candidate is removed when the window cannot be trusted as the run's
-            // own effect: a window with no exit means the script never started (a failed
-            // journal append or launch), so what appeared came from elsewhere; and a link with
-            // an inexact name cannot be read back, so whatever it points at, file or directory,
-            // could be left dangling.
-            let truncated = t.unknown.iter().any(|u| u == window::WINDOW_TRUNCATED);
-            let keep_all = if s.window.is_none() {
-                Some("the after-observation was not recorded; ownership is unknown")
-            } else if truncated {
-                // A cut window may have dropped a link to any candidate, so none is removed.
-                Some(TRUNCATED_WHY)
-            } else if s.window.is_some() && s.exit.is_none() {
-                Some(
-                    "the script never started (no exit was recorded); nothing it created is removed",
-                )
-            } else if entries.iter().any(inexact) {
-                Some(
-                    "a window entry has a name that cannot be shown exactly; nothing the trial created is removed",
-                )
-            } else {
-                None
-            };
-            paths.extend(items);
-            // The trial's own baseline candidates too: an inexact link may point at one, and a
-            // run that never started explains none of them.
-            if let Some(why) = keep_all {
-                paths.retain(|i| {
-                    if i.step != Step::Do {
-                        return true;
-                    }
-                    let line = format!("{} ({why})", visible(&i.path));
-                    retained.push((i.path.clone(), line));
-                    false
-                });
-            }
-        }
-        // Any trial's candidates, package trials included: that link may point at any of them.
-        if let Some(why) = other_why.as_deref() {
-            paths.retain(|i| {
-                if i.step != Step::Do {
-                    return true;
-                }
-                let line = format!("{} ({why})", visible(&i.path));
-                retained.push((i.path.clone(), line));
-                false
-            });
-        }
-        // Another script trial whose run did not finish, or whose window was cut, may have
-        // created any path again after its `before`, so no candidate is removed: neither a
-        // window candidate nor a baseline path, whatever kind of trial this one is.
-        let incomplete = others.iter().find(|o| {
-            o.script.as_ref().is_some_and(|s| {
-                s.window.is_none() || o.unknown.iter().any(|u| u == window::WINDOW_TRUNCATED)
-            })
-        });
-        if let Some(o) = incomplete {
-            paths.retain(|i| {
-                if i.step != Step::Do {
-                    return true;
-                }
-                let line = format!(
-                    "{} (script trial {} is incomplete; what it changed is not recorded)",
-                    visible(&i.path),
-                    o.trial_id
-                );
-                retained.push((i.path.clone(), line));
-                false
-            });
-        }
-        // A retained path is never removed, whichever list named it: a baseline item for a
-        // path a window rule retains (a LaunchAgents plist given as `--config`) goes.
-        paths
-            .retain(|i| i.step != Step::Do || !retained.iter().any(|(r, _)| same_path(r, &i.path)));
-        // After the merge, so a kept baseline path also holds a created directory.
-        // Holding a directory withdraws its vouch for a link into it, and keeping that link can
-        // hold another item, as can a held link; so repeat until neither changes. Each round
-        // that continues holds or keeps one more item, so the loop ends.
-        loop {
-            let h = hold(&mut paths, &retained);
-            let more = !h.is_empty();
-            retained.extend(h);
-            if !unvouch(&mut paths, &vouched) && !more {
-                break;
-            }
-        }
-        let mut held = Vec::new();
-        // A cut window may omit what any directory holds, a baseline one included, and a link
-        // with an inexact name cannot be followed to the directory it holds; a directory goes
-        // as a tree: none is removed. That withdraws each one's vouch for a link; no directory
-        // is left for a kept link to hold, so one `unvouch` is enough.
-        if let Some(why) = no_trees {
-            paths.retain(|i| {
-                let dir = matches!((&i.now, &i.step), (Now::Dir(..), Step::Do));
-                if dir {
-                    held.push(format!("{} ({why})", visible(&i.path)));
-                }
-                !dir
-            });
-            unvouch(&mut paths, &vouched);
-        }
-        let mut retained: Vec<String> = retained.into_iter().map(|(_, l)| l).collect();
-        retained.extend(held);
-        let d = Decision {
-            trial_id: t.trial_id.clone(),
-            tool: t.tool.clone(),
-            package,
-            deps,
-            paths,
-            retained,
-            unknown: t.unknown.clone(),
-            script: t.script.as_ref().map(|s| s.url.clone()),
-            interrupted: t.script.as_ref().is_some_and(|s| s.window.is_none()),
-            binary: binary.clone(),
-            stamp: stamp.clone(),
-        };
-        Ok((t, d))
+    let facts = Facts {
+        ctx,
+        trial: &args.trial,
+        binding: &binding,
+        binary: &binary,
+        stamp: &stamp,
+        runner: &runner,
+        sys,
+        home: &layout.home,
     };
 
     let readable =
         Store::open_read(sys, &layout, fail.clone())?.ok_or_else(crate::state_lost_refusal)?;
     readable.require_identity(&binding)?;
-    let (rec, first) = decide(&readable)?;
+    let (rec, first) = decide(&facts, &readable)?;
     stop()?;
     let digest = first.digest()?;
     if let Some(i) = &ctx.isolated {
@@ -1708,6 +1568,9 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             "note: this trial was recorded before data paths were observed; only its configuration paths are covered"
         )
         .map_err(w)?;
+    }
+    if let Some(blocked) = first.version_blocked() {
+        return Err(blocked);
     }
     if let Some(approved) = &args.yes_plan
         && *approved != digest
@@ -1734,7 +1597,7 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     store
         .require_identity(&binding)
         .map_err(|r| store.stamp(r))?;
-    let (_, locked) = decide(&store).map_err(|r| store.stamp(r))?;
+    let (_, locked) = decide(&facts, &store).map_err(|r| store.stamp(r))?;
     stop().map_err(|r| store.stamp(r))?;
     let locked_digest = locked.digest().map_err(|r| store.stamp(r))?;
     if locked_digest != digest {
@@ -1830,11 +1693,11 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
 
     let journaled = (|| -> Result<(), Refusal> {
         if let Some((adapter, item)) = &locked.package
-            && item.step == Step::Do
+            && *item.step() == Step::Do
         {
-            let failed = act("uninstall", adapter, &item.name, vec![], false, &|| {
-                let e = item.check_before(&runner, adapter)?;
-                package::uninstall_version(&runner, adapter, &e.selector, &e.version)?;
+            let failed = act("uninstall", adapter, item.name(), vec![], false, &|| {
+                let (selector, versions) = item.check_before(&runner, adapter)?;
+                package::uninstall_versions(&runner, adapter, selector, versions)?;
                 item.check_after(&runner, adapter)
             })?;
             if failed.is_some() {
@@ -1843,12 +1706,16 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
         }
         // Brew checks dependents against the whole set. A refusal keeps each dependency
         // another installed formula still needs.
-        let deps: Vec<_> = locked.deps.iter().filter(|d| d.step == Step::Do).collect();
+        let deps: Vec<_> = locked
+            .deps
+            .iter()
+            .filter(|d| *d.step() == Step::Do)
+            .collect();
         let remove_deps = |items: &[&PackageItem]| {
             let mut names = Vec::new();
             for item in items {
                 item.check_before(&runner, HOMEBREW)?;
-                names.push(item.name.clone());
+                names.push(item.name().to_string());
             }
             package::uninstall_formulae(&runner, &names)?;
             for item in items {
@@ -1857,17 +1724,13 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
             Ok(())
         };
         if !deps.is_empty() {
-            let names = deps
-                .iter()
-                .map(|d| d.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let names = deps.iter().map(|d| d.name()).collect::<Vec<_>>().join(" ");
             let failed = act("uninstall", HOMEBREW, &names, vec![], true, &|| {
                 remove_deps(&deps)
             })?;
             if failed == Some(Code::Conflict) {
                 for item in &deps {
-                    act("uninstall", HOMEBREW, &item.name, vec![], true, &|| {
+                    act("uninstall", HOMEBREW, item.name(), vec![], true, &|| {
                         remove_deps(std::slice::from_ref(item))
                     })?;
                 }
@@ -1915,38 +1778,19 @@ pub fn run(ctx: &Ctx, args: &Args, out: &mut dyn Write) -> Result<(), Refusal> {
     let receipt_name = if ops.is_empty() && !ended {
         None
     } else {
-        Some(store.write_receipt(&Receipt {
-            schema: SCHEMA,
-            op_id: run_id.clone(),
-            command: "purge".into(),
-            update: false,
-            started_at: rfc3339(started),
-            finished_at: rfc3339(finished),
-            binary: BinaryId {
-                version: binary.version.clone(),
-                commit: option_env!("DFM_BUILD_COMMIT").unwrap_or("unknown").into(),
-                sha256: binary.sha256.clone(),
-            },
-            profile: ProfileRef {
-                id: stamp.profile.clone(),
-                binding_digest: stamp.binding_digest.clone(),
-            },
-            machine_id: stamp.machine_id.clone(),
-            plan_digest: Some(digest.clone()),
-            approval: Some(Approval {
-                kind: "yes_plan".into(),
-                plan_digest: digest.clone(),
-                at: rfc3339(started),
+        Some(
+            store.write_receipt(&Receipt {
+                finished_at: rfc3339(finished),
+                result: RunResult {
+                    outcome: exit.name().into(),
+                    exit_code: exit.code(),
+                    counts: count_statuses(&ops),
+                },
+                operations: ops,
+                ..Receipt::begin(run_id.clone(), "purge", started, &binary, &stamp)
+                    .approved("yes_plan", &digest)
             }),
-            sources: vec![],
-            approvals: vec![],
-            result: RunResult {
-                outcome: exit.name().into(),
-                exit_code: exit.code(),
-                counts: count_statuses(&ops),
-            },
-            operations: ops,
-        }))
+        )
     };
     if ended {
         writeln!(out, "trial: state/trials/{trial_id}.json removed").map_err(w)?;

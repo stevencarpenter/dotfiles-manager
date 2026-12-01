@@ -207,7 +207,13 @@ impl Fx {
             return Vec::new();
         };
         let mut v: Vec<serde_json::Value> = dir
-            .map(|e| serde_json::from_slice(&fs::read(e.unwrap().path()).unwrap()).unwrap())
+            .map(|e| e.unwrap())
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_map(|e| match fs::read(e.path()) {
+                Ok(b) => Some(serde_json::from_slice(&b).unwrap()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("{e}"),
+            })
             .collect();
         v.sort_by_key(|r| r["started_at"].as_str().unwrap().to_string());
         v
@@ -2087,7 +2093,7 @@ esac
     fs::write(&uv, body).unwrap();
     fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
     l.push_module(
-        "\n[[resources]]\nid='sample'\nkind='package'\nadapter='uv-tool/v1'\n[resources.value]\nname='sample-cli'\nsource='git+https://example.org/sample@2.0.0'\nupdate_policy='hold'\n",
+        "\n[[resources]]\nid='sample'\nkind='package'\nadapter='uv-tool/v1'\n[resources.value]\nname='sample-cli'\nsource='git+https://example.org/sample@2.0.0'\n",
         &[],
         "add the sample tool",
     );
@@ -4220,7 +4226,9 @@ fn a_withheld_operation_does_not_count_in_the_combined_journal_check() {
 
 /// `brew` for the upgrade step: nothing outdated unless a marker says so, and `list` prints the
 /// `list-<name>` marker. With `outdated-codex`, the cask codex is outdated and its upgrade
-/// writes `codex 0.165.0` to `list-codex`; any other upgrade hangs.
+/// writes `codex 0.165.0` to `list-codex`; any other upgrade hangs. With `park`, the upgrade
+/// creates `git-broken`, as an upgrade of git would break it, waits for `release`, then removes
+/// `git-broken` unless `git-stays-broken` exists.
 const UPGRADE_BREW: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 here=$(dirname "$0")
@@ -4238,6 +4246,12 @@ case "$1" in
       echo '{"formulae":[],"casks":[]}'
     fi ;;
   upgrade)
+    if [ -e "$here/../st/park" ]; then
+      touch "$here/../st/git-broken"
+      i=0; while [ ! -e "$here/../st/release" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+      [ -e "$here/../st/git-stays-broken" ] || rm -f "$here/../st/git-broken"
+      rm -f "$here/../st/outdated-uv"; exit 0
+    fi
     if [ -e "$here/../st/outdated-git" ]; then rm "$here/../st/outdated-git"; exit 0; fi
     if [ -e "$here/../st/upgrade-ok" ]; then rm -f "$here/../st/outdated-uv"; exit 0; fi
     if [ -e "$here/../st/outdated-codex" ]; then
@@ -4707,6 +4721,23 @@ fn a_checkout_whose_configuration_runs_a_command_is_blocked_before_the_fetch() {
     assert_eq!(git(&copy, &["rev-parse", "--short", "HEAD"]), before);
 }
 
+#[test]
+fn the_checkout_updater_runs_no_hook_of_the_copy() {
+    let u = Up::new(r#"["checkouts"]"#);
+    let tool = Remote::new(u.fake.path(), "tool");
+    let (copy, before) = cloned_checkout(&u, &tool);
+    let ran = u.st("hook-ran");
+    let hook = copy.join(".git/hooks/post-merge");
+    fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let o = u.sync(&[]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains("  updated checkouts"), "{s}");
+    assert_ne!(git(&copy, &["rev-parse", "--short", "HEAD"]), before);
+    assert!(!ran.exists(), "the copy's post-merge hook ran");
+}
+
 /// The owner's `url.*.insteadOf` rewrites the declared url and the upstream alike, so the
 /// checkout is pulled; the rewrite is the owner's intent (Codex #102).
 #[test]
@@ -4730,6 +4761,51 @@ fn an_insteadof_rule_of_the_owner_rewrites_the_declared_url_too() {
         "{s}"
     );
     assert_eq!(git(&copy, &["rev-parse", "--short", "HEAD"]), after);
+}
+
+#[test]
+fn a_token_that_an_insteadof_rule_adds_is_never_printed_or_recorded() {
+    let u = Up::new(r#"["checkouts"]"#);
+    let tool = Remote::new(u.fake.path(), "tool");
+    put(&tool.seed, "README", "v1\n");
+    tool.push("v1");
+    let declared = "https://example.invalid/o/tool";
+    let copy = u.fx.h("x/tool");
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    git(
+        u.fake.path(),
+        &["clone", "-q", &tool.origin(), copy.to_str().unwrap()],
+    );
+    git(&copy, &["remote", "set-url", "origin", declared]);
+    put(
+        &u.fx.upstream.seed,
+        "base/modules/extra/module.toml",
+        &format!(
+            "{}\n[[resources]]\nid = \"tool\"\nkind = \"package\"\nadapter = \"git-checkout/v1\"\n[resources.value]\nurl = \"{declared}\"\npath = \"x/tool\"\n",
+            common::EXTRA,
+        ),
+    );
+    u.fx.upstream.push("declare the checkout");
+    fs::write(
+        u.fx.h(".gitconfig"),
+        "[url \"https://x-access-token:s3cret-token@127.0.0.1:9/\"]\n\tinsteadOf = https://example.invalid/\n",
+    )
+    .unwrap();
+    let o = u.sync(&[]);
+    let s = stdout(&o);
+    assert_eq!(code(&o), 0, "{s}\n{}", stderr(&o));
+    assert!(!s.contains("s3cret-token"), "{s}");
+    assert!(!stderr(&o).contains("s3cret-token"), "{}", stderr(&o));
+    assert!(!s.contains("not the declared"), "{s}");
+    assert!(s.contains("  failed checkouts"), "{s}");
+    assert!(s.contains(" fetch --quiet "), "{s}");
+    let dir = u.fx.h(".local/state/dotfiles-manager/state/receipts");
+    let receipts: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(receipts.iter().any(|r| r.contains("updater:checkouts")));
+    assert!(receipts.iter().all(|r| !r.contains("s3cret-token")));
 }
 
 /// A HOME directory linked into the bound checkout, as `~/.config/tmux` is on the M5: a declared
@@ -5003,6 +5079,78 @@ fn an_updater_whose_formulae_brew_does_not_touch_runs_beside_brew_upgrade() {
     in_order(&s, &["  current codex", "  pending brew"]);
 }
 
+fn breakable_git(u: &Up) {
+    let p = u.fake.path().join("bin/git");
+    fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\nst={}\nif [ -e \"$st/git-broken\" ]; then echo refused >> \"$st/git-refused\"; exit 1; fi\nexec /usr/bin/git \"$@\"\n",
+            u.fake.path().join("st").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn codex_parked_beside_brew(git_stays_broken: bool) -> String {
+    let u = Up::new(r#"["brew", "codex"]"#);
+    breakable_git(&u);
+    fs::write(u.st("outdated-uv"), "").unwrap();
+    fs::write(u.st("park"), "").unwrap();
+    fs::write(
+        u.st("brew-deps"),
+        "git: gettext pcre2\nlefthook: \nmise: \nopenssh: openssl@4\nuv: \nreadline: \n",
+    )
+    .unwrap();
+    if git_stays_broken {
+        fs::write(u.st("git-stays-broken"), "").unwrap();
+    }
+    let child = u
+        .command(&[])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    while fs::read_to_string(u.st("git-refused"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+        < 2
+    {
+        assert!(t0.elapsed().as_secs() < 60, "{}", u.log());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(u.log().contains("codex update"), "{}", u.log());
+    fs::write(u.st("release"), "").unwrap();
+    let o = child.wait_with_output().unwrap();
+    let s = stdout(&o);
+    assert_eq!(code(&o), 0, "{s}\n{}", stderr(&o));
+    s
+}
+
+#[test]
+fn a_row_whose_tracked_read_fails_while_brew_runs_is_read_again_when_brew_ends() {
+    let s = codex_parked_beside_brew(false);
+    assert!(!s.contains("could not be checked"), "{s}");
+    in_order(&s, &["upgrade:\n", " brew ", "  current codex"]);
+}
+
+#[test]
+fn a_parked_row_that_still_cannot_be_read_after_brew_fails() {
+    let s = codex_parked_beside_brew(true);
+    in_order(
+        &s,
+        &[
+            "upgrade:\n",
+            "  failed brew",
+            "the tracked files could not be checked after brew",
+            "  failed codex",
+            "the tracked files could not be checked after codex",
+        ],
+    );
+}
+
 /// Runs `["brew", "codex"]` to its end and checks that codex started after brew's last command.
 fn codex_waits_for_brew(u: &Up) {
     let o = u.sync(&[]);
@@ -5036,6 +5184,34 @@ fn every_dependent_waits_for_brew_when_its_dependencies_cannot_be_read() {
     fs::write(u.st("outdated-uv"), "").unwrap();
     fs::write(u.st("upgrade-ok"), "").unwrap();
     codex_waits_for_brew(&u);
+}
+
+#[test]
+fn a_blocked_updater_that_changed_a_tracked_file_fails_its_row() {
+    let u = Up::new(r#"["claude"]"#);
+    let o = u.sync(&["--no-upgrade"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let tracked = u.fx.root.join("profiles/t-01.toml");
+    put(
+        &u.fx.home.path().join(".local/bin"),
+        "claude",
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo changed >> {}\nexit 0\n",
+            tracked.display()
+        ),
+    );
+    let o = u.sync(&[]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains("  failed claude"), "{s}");
+    assert!(
+        s.contains("    note: claude --version printed no version"),
+        "{s}"
+    );
+    assert!(
+        s.contains("    note: E_CONFLICT: claude changed the tracked file "),
+        "{s}"
+    );
 }
 
 /// A tracked file that changes while two updaters run is charged to both: each row fails and
@@ -5291,6 +5467,34 @@ fn a_refused_sync_runs_no_updater() {
     let o = u.sync(&[]);
     assert_ne!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
     assert_eq!(u.log(), "");
+}
+
+#[test]
+fn a_scope_that_fails_after_publication_runs_no_updater() {
+    let u = Up::new(r#"["claude"]"#);
+    fs::write(u.fake.path().join("bin/brew"), common::providers::FAKE_BREW).unwrap();
+    fs::write(u.fake.path().join("fail"), "").unwrap();
+    put(
+        &u.fx.upstream.seed,
+        "base/modules/extra/module.toml",
+        &format!(
+            "{}\n[[resources]]\nid = \"atuin\"\nkind = \"package\"\nadapter = \"homebrew/v1\"\n[resources.value]\nname = \"atuin\"\nupdate_policy = \"rolling\"\ndowngrade = \"forbid\"\n",
+            common::EXTRA
+        ),
+    );
+    u.fx.upstream.push("declare a package");
+    let o = u.sync(&[]);
+    let s = stdout(&o);
+    assert_eq!(code(&o), 1, "{s}\n{}", stderr(&o));
+    assert!(s.contains("  packages: failed"), "{s}");
+    let brew = fs::read_to_string(u.fake.path().join("log")).unwrap_or_default();
+    assert!(brew.contains("brew install"), "{brew}");
+    assert_eq!(u.log(), "");
+    assert!(
+        u.fx.receipt_docs()
+            .iter()
+            .all(|r| r["command"] != "upgrade" && r["command"] != "upgrade-step")
+    );
 }
 
 #[test]
@@ -5580,6 +5784,85 @@ fn an_updater_that_asks_the_terminal_fails_instead_of_waiting() {
     assert!(done, "sync waited at the terminal: {}", stdout(&o));
     // Output on a terminal is colored, so read the summary line.
     assert!(stdout(&o).contains("upgrade: failed=1"), "{}", stdout(&o));
+}
+
+fn gated_codex(u: &Up) {
+    put(
+        &u.fx
+            .home
+            .path()
+            .join(".codex/packages/standalone/current/bin"),
+        "codex",
+        &format!(
+            "#!/bin/sh\nst={}\ncase \"$1\" in\n  --version) echo 'codex-cli 0.164.0' ;;\n  update) i=0; while [ ! -e \"$st/release\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done ;;\nesac\n",
+            u.fake.path().join("st").display()
+        ),
+    );
+}
+
+fn wait_for_step(u: &Up, name: &str) {
+    let t0 = std::time::Instant::now();
+    let resource = format!("updater:{name}");
+    while !u.fx.receipt_docs().iter().any(|r| {
+        r["command"] == "upgrade-step" && r["operations"][0]["resource"] == resource.as_str()
+    }) {
+        assert!(t0.elapsed().as_secs() < 60, "no step receipt for {name}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn an_upgrade_step_error_starts_no_more_updaters_and_records_the_running_ones() {
+    let u = Up::new(r#"["claude", "codex", "side-channels"]"#);
+    gated_codex(&u);
+    let child = u
+        .command_env(&[("DFM_FAILPOINT", "sync-after-upgrade-step:error")], &[])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_step(&u, "claude");
+    fs::write(u.st("release"), "").unwrap();
+    let o = child.wait_with_output().unwrap();
+    let s = stdout(&o);
+    assert_ne!(code(&o), 0, "{s}");
+    assert!(s.contains("  upgrade: failed (E_IO_FAILED)"), "{s}");
+    let steps: Vec<String> =
+        u.fx.receipt_docs()
+            .into_iter()
+            .filter(|r| r["command"] == "upgrade-step")
+            .map(|r| r["operations"][0]["resource"].as_str().unwrap().to_string())
+            .collect();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert!(steps.contains(&"updater:codex".to_string()), "{steps:?}");
+    assert!(!s.contains("side-channels ("), "{s}");
+    assert!(u.upgrade_receipts().is_empty());
+}
+
+#[test]
+fn a_halted_upgrade_step_keeps_the_warnings_of_the_rows_before_it() {
+    let u = Up::new(r#"["claude", "codex"]"#);
+    gated_codex(&u);
+    fs::write(u.st("fail-claude"), "").unwrap();
+    let child = u
+        .command(&[])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_step(&u, "claude");
+    let receipts = u.fx.h(".local/state/dotfiles-manager/state/receipts");
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::write(u.st("release"), "").unwrap();
+    let o = child.wait_with_output().unwrap();
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o700)).unwrap();
+    let s = stdout(&o);
+    assert_ne!(code(&o), 0, "{s}");
+    assert!(s.contains("  upgrade: failed ("), "{s}");
+    assert!(
+        s.contains("\nwarning: upgrade claude failed: claude update exited 1"),
+        "{s}"
+    );
 }
 
 #[test]

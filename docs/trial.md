@@ -9,7 +9,8 @@ The `trial` command (`try <tool>` in DESIGN.md section 7): try a tool without au
 | Record write (atomic, exclusive create, identity, claim and secret checks) and load | `crates/engine/src/store.rs` (`write_trial`, `load`) |
 | Provider probes and installs (`homebrew/v1`, `mise/v1`) | `crates/cli/src/adapters/package.rs` |
 | Tests with `brew` and `mise` look-alikes | `crates/cli/tests/trial.rs`, scripts in `crates/cli/tests/common/providers.rs` |
-| Script trial: fetch, cache, environment, sandbox profile, run, record | `crates/cli/src/trial_cmd/script.rs` |
+| Script trial: fetch, cache, preview, digest, run, record | `crates/cli/src/trial_cmd/script.rs` |
+| Script download, environment, sandbox profile and protected set, confined run (shared with `script/v1`) | `crates/cli/src/sandbox.rs` |
 | Script trial window: watch set, caps, diff, installed binary | `crates/cli/src/trial_cmd/window.rs` |
 | Script record types (`TrialScript`, `ScriptExit`, `WindowEntry`), schema 5 | `crates/model/src/state.rs` |
 | Script trial run under the real `sandbox-exec` | `crates/cli/tests/trial_script.rs` |
@@ -143,7 +144,7 @@ The script does not get dfm's environment. It gets exactly these variables, sort
 | `USER` | `USER` from dfm's environment, else `LOGNAME`, else the output of `id -un`. |
 | `LOGNAME` | `LOGNAME` from dfm's environment, else the `USER` value. |
 | `TMPDIR` | dfm's `TMPDIR` when it is absolute, else `getconf DARWIN_USER_TEMP_DIR`. Canonicalized, because the sandbox matches real paths. |
-| `SHELL` | The account's login shell (`UserShell` from the directory service) when it is an absolute path without whitespace. Else dfm's `SHELL` when absolute, else `/bin/sh`. |
+| `SHELL` | The account's login shell (`UserShell` from the directory service, read with `dscl` through the runner: 10 s, 4 KiB of output) when it is an absolute path without whitespace. Else dfm's `SHELL` when absolute, else `/bin/sh`. |
 | `PATH` | The runner's fixed path. |
 | `LANG`, `LC_ALL`, `ZDOTDIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `XDG_BIN_HOME` | Copied from dfm's environment when set and not empty. |
 | `TERM` | Copied with `--tty` only. |
@@ -158,7 +159,7 @@ The profile is SBPL text with one rule per line. A later rule wins over an earli
 1. `(version 1)` and `(allow default)`.
 2. Deny `file-write*` on the subpath `/`.
 3. Allow `file-write*` on the subpaths of HOME, the canonical `TMPDIR`, `/private/tmp` and `/dev`.
-4. Deny `file-write*` on each denied tree as a subpath: the guarded checkouts of the bound root (`guarded_checkouts`, `crates/cli/src/sync_cmd.rs`), the state root, the configuration directory, the data directory, the cache directory, and the real directory of dfm's executable (the parent of the resolved path).
+4. Deny `file-write*` on each denied tree as a subpath: the guarded checkouts of the bound root (`guarded_checkouts`, `crates/cli/src/git.rs`), the state root, the configuration directory, the data directory, the cache directory, and the real directory of dfm's executable (the parent of the resolved path).
 5. Deny `file-write*` on each denied path as a literal, in both forms. The denied paths are every ledger target, the lock file and dfm's own executable path. The no-follow form names the link itself, so the script cannot rename, remove or replace it. The resolved form stops a write through the link. Each link strictly below HOME on the way to a denied tree or path is also a literal, and so is each ancestor of a denied tree or path that is strictly below HOME. A rename or `chmod` of `~/.config` is denied. A new entry inside `~/.config` is allowed.
 6. Deny `process-exec` of `/usr/bin/sudo`, `/usr/bin/su` and `/usr/bin/osascript`.
 
@@ -273,7 +274,7 @@ The record is not changed by an update. It keeps what the trial saw at its start
 | Native isolated configuration | Not used. No adapter declares one, and the trial does not start the tool. |
 | Dependencies | Recorded in `package.install.dependencies` from the provider's own listing (brew only; mise lists none). A dependency may be shared, so purge must decide per dependency. |
 | Pre-existing tool | Still recorded (baseline, owners, candidates) with a `current` receipt, so `adopt` can later promote its configuration. |
-| Second trial of a tool | Refused (`E_CONFLICT`) while the record exists, also when its install was interrupted. `--id` names a second trial. |
+| Second trial of a tool | Refused (`E_CONFLICT`) while the record exists, also when its install was interrupted. The check runs before any probe, so `--preview` reports it. `--id` names a second trial. The fix names `dfm purge <id>` for an active record; an adopted record stays, so its fix names only `--id`. |
 | Receipt for a crash | None. A crash after the record or the intent leaves the record, the journal and `state check`'s finding. Only a run that reaches its end writes a receipt. |
 | Signal handlers | Armed once, before the first probe. The gate test in `crates/cli/tests/gate.rs` lists `trial_cmd.rs` beside `apply_cmd.rs` as the only callers. |
 
@@ -288,8 +289,8 @@ The record is not changed by an update. It keeps what the trial saw at its start
 
 ## What adopt and purge inherit
 
-- **Install attribution.** Purge matches `package.install.op_id` to a successful trial receipt. It compares the exact versions in `package.install.verified` with the live provider. A failed or interrupted install and a legacy record without these versions provide no authority to uninstall. A version installed later, including a rolling update without independent ownership evidence, is retained.
+- **Install attribution.** Purge matches `package.install.op_id` to a successful trial receipt. It compares the exact versions in `package.install.verified` with the live provider. A failed or interrupted install and a legacy record without these versions provide no authority to uninstall. For mise, purge removes every installed version the trial's selector matches, so a version a rolling update added beside the trial's goes too. For Homebrew, a rack with exactly one version is removed, also when an upgrade replaced the trial's version. When a Homebrew rack holds several versions, purge changes nothing and prints the uninstall command (docs/purge.md).
 - **Baseline for restore.** `baseline.paths` with `existed` and `sha256` as observed before the install. `existed: false` is not delete authority: nothing observes the path after the install, so a file created there by anything else is indistinguishable from the tool's. Purge treats such a path as a candidate that needs its own approval (its preview shows the live hash and the approved digest covers it). It restores nothing for a pre-existing path whose hash no longer matches, and never touches a path with `existed: true` and no hash (a directory).
-- **Owners.** `baseline.owners` says who had the tool. A pre-existing tool is never uninstalled. A dependency in `package.install.dependencies` is uninstalled only when no other active trial names it and Homebrew finds no installed formula that needs it. Purge reads no module (docs/purge.md, "Known limits").
+- **Owners.** `baseline.owners` says who had the tool. A pre-existing tool is never uninstalled. A dependency in `package.install.dependencies` is uninstalled only when no other active trial or module names it, its install receipt says `installed_on_request: false`, and no installed formula or cask needs it (docs/purge.md, "Homebrew receipts").
 - **Unknown effects.** Purge reports the `unknown` entries as retained or unattributed, never as cleaned.
 - **Candidates for adopt.** `baseline.paths` are the files adopt reviews and promotes into a module. `package.adapter` and `package.name` are the install declaration it generates. For a script trial, each window entry `created` at the top level of `~/.config` is a candidate too, and `script` (URL, effective URL, shell, arguments, `--env` names, `binary.path`) is the `script/v1` declaration it generates (docs/adopt.md, "Script trials").

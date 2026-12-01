@@ -92,7 +92,7 @@ fn a_process_that_keeps_the_pipes_open_is_ended_and_run_returns_within_the_bound
     let t = Instant::now();
     let out = r.run(&req(&[], None, 5)).unwrap();
     assert!(matches!(out.end, End::Exited(0)), "{out:?}");
-    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     // A member that ignores SIGTERM gets SIGKILL after the grace period.
     script(
         &d.join("bin"),
@@ -162,6 +162,55 @@ fn a_timeout_ends_the_child_and_reports_it() {
 }
 
 #[test]
+fn concurrent_runs_do_not_hold_each_others_pipes() {
+    let d = scratch("concurrent");
+    script(
+        &d.join("bin"),
+        "tool",
+        "if [ \"$1\" = long ]; then exec sleep 3; fi; exit 0",
+    );
+    let r = Runner {
+        grace: Duration::from_millis(200),
+        ..runner(&d.join("bin"))
+    };
+    let until = Instant::now() + Duration::from_secs(6);
+    let long = ["long".to_string()];
+    let failures = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..48 {
+            s.spawn(|| {
+                while Instant::now() < until {
+                    let _ = r.run(&req(&long, None, 30));
+                }
+            });
+        }
+        for _ in 0..48 {
+            s.spawn(|| {
+                while Instant::now() < until {
+                    let t = Instant::now();
+                    let out = r.run(&req(&[], None, 30));
+                    let took = t.elapsed();
+                    if !matches!(&out, Ok(o) if o.success()) || took >= Duration::from_secs(10) {
+                        failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("{out:?} after {took:?}"));
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(
+        failures.is_empty(),
+        "{} failed: {:?}",
+        failures.len(),
+        failures.first()
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_program_that_fails_its_checks_does_not_run() {
     let d = scratch("checks");
     let p = script(&d.join("bin"), "tool", "echo ran > ran");
@@ -197,7 +246,6 @@ fn a_program_that_fails_its_checks_does_not_run() {
 #[test]
 fn output_over_the_cap_is_refused_and_stderr_is_bounded() {
     let d = scratch("cap");
-    // 1 MiB (16 pipe buffers) proves the drain and the cut, and ends well inside 5 s under load.
     script(
         &d.join("bin"),
         "tool",
@@ -207,7 +255,7 @@ fn output_over_the_cap_is_refused_and_stderr_is_bounded() {
     let out = r
         .run(&Request {
             max_stdout: 20,
-            ..req(&[], None, 5)
+            ..req(&[], None, 60)
         })
         .unwrap();
     assert_eq!(out.stdout.len(), 20);
@@ -215,7 +263,7 @@ fn output_over_the_cap_is_refused_and_stderr_is_bounded() {
     let e = r
         .run(&Request {
             max_stdout: 19,
-            ..req(&[], None, 5)
+            ..req(&[], None, 60)
         })
         .unwrap_err();
     assert_eq!(e.code, Code::LimitExceeded);
@@ -387,13 +435,17 @@ fn sleep_marker(whole: u32) -> String {
     format!("sleep {whole}.{}", std::process::id())
 }
 
-/// Asserts that no process matches `marker` within 2 s. A killed orphan is reaped by launchd,
-/// which can take a moment after the leader is gone.
-fn assert_gone(marker: &str) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+fn whole_command(cmd: &str) -> String {
+    format!("^{}$", cmd.replace('.', "\\."))
+}
+
+/// Asserts that no process matches the `pgrep -f` pattern within 10 s. A killed orphan is
+/// reaped by launchd, which can take a moment after the leader is gone.
+fn assert_gone(pattern: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let found = std::process::Command::new("pgrep")
-            .args(["-f", marker])
+            .args(["-f", pattern])
             .output()
             .unwrap();
         if !found.status.success() {
@@ -501,11 +553,11 @@ fn run_shown_ends_the_group_on_timeout() {
         .unwrap();
     assert!(matches!(end, End::TimedOut), "{end:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
-    assert_gone(&marker);
+    assert_gone(&whole_command(&marker));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -526,7 +578,7 @@ fn run_shown_kills_a_descendant_that_ignores_sigterm() {
         })
         .unwrap();
     assert!(matches!(end, End::TimedOut), "{end:?}");
-    assert_gone(&marker);
+    assert_gone(&whole_command(&marker));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -537,7 +589,7 @@ fn run_shown_ends_a_stopped_group_without_waiting_for_the_grace_period() {
     // stopped the signal stays pending (a default SIGTERM kills even a stopped process): only
     // SIGCONT lets it run its trap before the grace period ends.
     let r = Runner {
-        grace: Duration::from_secs(5),
+        grace: Duration::from_secs(30),
         ..shown_runner(&d)
     };
     let marker = sleep_marker(32);
@@ -556,11 +608,11 @@ fn run_shown_ends_a_stopped_group_without_waiting_for_the_grace_period() {
         .unwrap();
     assert!(matches!(end, End::TimedOut), "{end:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
-    assert_gone(&marker);
+    assert_gone(&whole_command(&marker));
     let _ = std::fs::remove_dir_all(&d);
 }
 

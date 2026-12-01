@@ -33,7 +33,6 @@ ADAPTERS = {
         "git-checkout/v1",
         "duckdb-extension/v1",
     },
-    "application": {"firstmate-native/v1"},
     "service": {"launchd-agent/v1", "brew-service/v1", "omlx-app/v1"},
 }
 FILE_KINDS = {"link", "render", "merge", "assemble", "secret"}
