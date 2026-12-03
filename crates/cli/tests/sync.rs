@@ -2282,6 +2282,14 @@ fn secrets_without_a_session_are_skipped_and_the_warning_ends_stdout() {
     assert!(s.ends_with(&format!("{warning}\n")), "{s}");
     let o = l.sync(&digest_of(&p), &[]);
     assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    // One `op signin` per process: the preview's, then the run's review. The checks under the
+    // lock and after publication only ask `op whoami` (DFM-90).
+    let signins = l
+        .log()
+        .lines()
+        .filter(|x| x.starts_with("op signin"))
+        .count();
+    assert_eq!(signins, 2, "{}", l.log());
     let s = stdout(&o);
     in_order(
         &s,

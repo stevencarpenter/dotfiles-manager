@@ -14,6 +14,7 @@ use dfm_model::resolve::{Resolved, Value};
 use dfm_model::{Code, Refusal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub const ADAPTER: &str = dfm_model::plan::SECRET_ADAPTER;
@@ -21,6 +22,11 @@ pub const ADAPTER: &str = dfm_model::plan::SECRET_ADAPTER;
 const WHOAMI_TIMEOUT: Duration = Duration::from_secs(30);
 /// `op signin` can wait for the owner to approve the 1Password app's prompt.
 const SIGNIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// The accounts this process already ran `op signin` for. `sync` checks the session in its
+/// review, under the writer lock and after publication: only the first check asks the app, so
+/// a run shows at most one prompt per account, and a prompt approved late cannot make the
+/// locked plan differ from the reviewed one.
+static SIGNIN_ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// `op inject` resolves each reference against the vault.
 const INJECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// A rendered secret file is bounded like any published file.
@@ -82,17 +88,30 @@ pub fn credential(runner: &Runner, account: &str) -> Result<(), Refusal> {
 /// failed `op whoami` is followed by one `op signin --account <account>`, which asks the app
 /// (the app may show its prompt) and authorizes this process's later `op` calls, then by
 /// `op whoami` again, whose answer decides. A failed or unanswered `op signin` is no session.
+/// `op signin` runs at most once per account in one process ([`SIGNIN_ASKED`]). It runs in the
+/// manager's session: the app authorizes the session, so a child in a new session would not
+/// authorize the later calls.
 /// Without the integration, `op signin` may print a session token: its output is dropped
 /// unread, and only an `OP_SESSION_` variable the caller already has gives a session.
 fn whoami(runner: &Runner, account: &str) -> Result<Option<String>, Refusal> {
     let Some(first) = ask_whoami(runner, account)? else {
         return Ok(None);
     };
+    let first_ask = SIGNIN_ASKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(account.to_string());
+    if !first_ask {
+        return Ok(Some(first));
+    }
     let args = ["signin".to_string(), "--account".into(), account.into()];
     let env = dfm_engine::proc::passthrough(&OP_ENV_PREFIXES);
     let out = runner.probe(&request(&args, &env, None, SIGNIN_TIMEOUT))?;
     let signin = match out.end {
-        End::Exited(0) => return ask_whoami(runner, account),
+        End::Exited(0) => {
+            return Ok(ask_whoami(runner, account)?
+                .map(|again| format!("{first}; op signin exited 0; {again}")));
+        }
         End::Exited(c) => format!("op signin exited {c}"),
         End::TimedOut => format!("op signin did not answer within {SIGNIN_TIMEOUT:?}"),
         End::Signaled => "op signin was ended by a signal".to_string(),

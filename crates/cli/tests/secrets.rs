@@ -44,6 +44,7 @@ printf '%s | session=%s user=%s\n' "$*" "${OP_SESSION_planted:-unset}" "${USER:-
 # As the 1Password app does: `signin` authorizes when the app is unlocked. It prints a token,
 # which must never reach the manager's output.
 if [ "$1" = signin ]; then
+  [ -e "$here/../app-useless" ] && exit 0
   [ -e "$here/../app-unlocked" ] || { echo "[ERROR] declined PLANTED-STDERR-9c4f" >&2; exit 1; }
   touch "$here/../signed-in"
   echo 'export OP_SESSION_planted="PLANTED-TOKEN-7a3c"'
@@ -316,6 +317,22 @@ fn without_a_session_secrets_exits_3_before_any_write_and_the_preview_still_show
         stderr(&o)
     );
     assert!(!stderr(&o).contains(STDERR_MARK) && !text(&o.stdout).contains(STDERR_MARK));
+}
+
+/// An `op signin` that exits 0 without giving a session is still no session, and the note says
+/// that the sign-in ran.
+#[test]
+fn a_signin_that_gives_no_session_is_named_in_the_refusal() {
+    let fx = Fx::new();
+    fx.sign_in(false);
+    fs::write(fx.fake.path().join("app-useless"), "").unwrap();
+    let o = fx.preview();
+    assert_eq!(code(&o), 3, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        stderr(&o).contains("op whoami exited 1; op signin exited 0; op whoami exited 1"),
+        "{}",
+        stderr(&o)
+    );
 }
 
 /// DFM-90: with the 1Password app integration, `op whoami` fails in a process the app has not
