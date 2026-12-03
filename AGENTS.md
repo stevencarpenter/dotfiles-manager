@@ -4,16 +4,19 @@
 
 ## Commands
 
+    just check-fixtures        # fixture shape and references, under 1 s
+    just check-scripts         # ruff, shell syntax, shellcheck, the staged-gate test, about 5 s
     just check                 # scripts/check_all.sh: fixtures, scripts, rust-style, rust-tests (network install tests included)
     just check-commit          # what the commit hook runs: fixtures, scripts, rust-style
     just check-style           # cargo fmt --check and cargo clippy -D warnings, with and without test-isolation
     just check-tests           # cargo test of the workspace, then the network install tests
     cargo test --locked -p dfm-cli --features test-isolation --test <target>   # one CLI test target
-    uv run scripts/check_examples.py                                         # the fixture checker alone
 
 Install the hooks once per clone with `lefthook install`. The commit hook runs `fixtures`, `scripts`, and `rust-style` on the staged tree. The push hook runs `rust-tests` on each pushed tip. Both build into `target/gate`. Hosted CI runs the same script, and branch protection on `main` requires its `gate` job. Keep `scripts/check_all.sh` the one gate for the hooks, `just`, and CI.
 
 The CLI test targets need the feature `dfm-cli/test-isolation`. A plain `cargo test` skips them, and the `gate` target then fails on purpose. The network install tests are `#[ignore]`d, need crates.io, and build the manager in release mode. Set `DFM_SKIP_NETWORK_TESTS=1` to skip them.
+
+Prerequisites: the Rust crates build only on macOS (`platform_macos` has a `compile_error!` for other targets). On another OS, run only `check-fixtures` and `check-scripts`. Those two need `uv`, and their first run downloads Python 3.14 and ruff 0.14.14. `check-scripts` fails without `shellcheck` unless `DFM_SKIP_SHELLCHECK=1` is set. The push hook (`rust-tests` with the network install tests) took 824 s on one run. A fresh worktree starts with an empty `target/`, so its first Rust build is a full build.
 
 ## Layout
 
@@ -30,7 +33,7 @@ The CLI test targets need the feature `dfm-cli/test-isolation`. A plain `cargo t
 
 - Do not commit a symlink, including a `CLAUDE.md` link to this file. `bootstrap.sh install` archives the whole commit and refuses any symlink in it with `E_SOURCE_UNTRUSTED`, so `install` and `dfm self-update` fail for that commit.
 - `dfm self-update` builds `HEAD` of a local checkout, or the commit that `--commit` names. The checkout is the `--source` path, or else the path recorded in `~/.local/share/dotfiles-manager/source`.
-- Do not run `apply`, `sync`, `secrets`, `packages`, `services`, `trial`, `adopt`, or `purge` against the live HOME without the owner's approval. Use the isolated HOME from `docs/authoring.md` (`--home` exists only in a `test-isolation` build).
+- Do not write to the live HOME without the owner's approval. This covers `apply`, `sync`, `secrets`, `packages`, `services`, `trial`, `adopt`, `purge`, `dfm self-update`, and `scripts/bootstrap.sh install` or `uninstall`, which switch or remove the active manager. Use the isolated HOME from `docs/authoring.md` (`--home` exists only in a `test-isolation` build).
 - Do not push, publish, or deploy live configuration without separate authorization.
 - The examples are synthetic. Do not deploy them or put real names, accounts, or secrets in them.
 - A change to the `channel` in `rust-toolchain.toml` needs a new `[manager] toolchain` and `toolchain_tree_sha256` in `dotfiles-manager.lock` in the same commit. `docs/bootstrap.md` gives the digest procedure.
