@@ -967,14 +967,86 @@ fn mise_installed(env: &Env) -> Result<BTreeSet<(String, String)>, (String, bool
     Ok(set)
 }
 
-/// `mise install` for the configured tools that are missing, then `mise upgrade` without
-/// `--bump`: the newest version inside each configured range, so no configuration file is
-/// written. Each tool version the install adds is a note, and makes the row `updated`. mise
-/// removes the replaced version after its own grace period (`upgrade.prune_after`).
+/// The first word of `mise --version`, such as `2026.12.1`.
+fn mise_version(env: &Env) -> Result<String, (String, bool)> {
+    let out = call(
+        env.provider,
+        "mise",
+        &args(&["--version"]),
+        &[],
+        env.timeouts.short,
+    )?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+        .ok_or_else(|| ("mise --version printed no version".into(), false))
+}
+
+/// `mise self-update --yes` first: mise from its official installer updates itself and its
+/// plugins, to the newest release older than its minimum release age, and checks the release
+/// signature. A self-update that fails (a packaged mise refuses it, or a plugin update fails) is
+/// a note that fails the row at its end, and the tools still roll with the installed mise. A
+/// version that cannot be read after it is a note that makes the row `pending`. Then `mise install` for the configured
+/// tools that are missing, then `mise upgrade` without `--bump`: the newest version inside
+/// each configured range, so no configuration file is written. A new mise version or each tool
+/// version the install adds is a note, and makes the row `updated`. mise removes the replaced
+/// tool version after its own grace period (`upgrade.prune_after`).
 fn mise(mut d: Draft, env: &Env) -> Row {
-    if let Err(e) = env.provider.resolve("mise") {
-        d.notes.push(e.detail);
-        return d.end(Status::Blocked);
+    let path = match env.provider.resolve("mise") {
+        Ok(p) => p,
+        Err(e) => {
+            d.notes.push(e.detail);
+            return d.end(Status::Blocked);
+        }
+    };
+    let before = match mise_version(env) {
+        Ok(v) => v,
+        Err(e) => return d.stop(e),
+    };
+    d.before = Some(before.clone());
+    let mut self_failed = false;
+    match call(
+        env.provider,
+        "mise",
+        &args(&["self-update", "--yes"]),
+        &[],
+        env.timeouts.long,
+    ) {
+        Ok(_) => {}
+        Err((why, true)) => return d.stop((why, true)),
+        Err((why, false)) => {
+            d.notes.push(why);
+            // The provider path searches /opt/homebrew/bin first, so a packaged copy shadows
+            // the official one.
+            let official = env.home.join(".local/bin/mise");
+            if path != official {
+                d.notes.push(format!(
+                    "mise resolves to {}, not {}; a packaged mise refuses self-update: remove it (brew uninstall mise) and keep the official installer's copy",
+                    path.display(),
+                    official.display()
+                ));
+            }
+            self_failed = true;
+        }
+    }
+    let mut unknown = false;
+    match mise_version(env) {
+        Ok(v) => d.after = Some(v),
+        Err((why, true)) => return d.stop((why, true)),
+        Err((why, false)) => {
+            unknown = true;
+            d.notes.push(if self_failed {
+                format!("the mise version after the failed self-update is unknown: {why}")
+            } else {
+                format!("mise self-update ran, but the new version is unknown: {why}")
+            });
+        }
+    }
+    let moved = d.after.as_ref().is_some_and(|a| *a != before);
+    if let (true, Some(after)) = (moved, d.after.as_deref()) {
+        d.notes
+            .push(format!("mise {before} -> {after} self-updated"));
     }
     let had = match mise_installed(env) {
         Ok(s) => s,
@@ -1013,8 +1085,14 @@ fn mise(mut d: Draft, env: &Env) -> Row {
         )
     };
     let mut row = roll(d, "mise upgrade", before, &upgrade, &list);
-    if added > 0 && row.status == Status::Current {
+    if (added > 0 || moved) && row.status == Status::Current {
         row.status = Status::Updated;
+    }
+    if self_failed && row.status != Status::Pending {
+        row.status = Status::Failed;
+    } else if unknown && row.status != Status::Failed {
+        // As for a native tool: the update ran and the new version could not be read.
+        row.status = Status::Pending;
     }
     row
 }
@@ -2466,7 +2544,7 @@ fn preview_command(u: Updater, env: &Env) -> String {
         },
         Updater::Mise => match env.provider.resolve("mise") {
             Ok(p) => format!(
-                "would run mise ls --installed --json, mise install, mise outdated --json, mise upgrade ({})",
+                "would run mise self-update --yes, mise ls --installed --json, mise install, mise outdated --json, mise upgrade ({})",
                 p.display()
             ),
             Err(e) => format!("blocked: {}", e.detail),
@@ -4012,12 +4090,15 @@ mod tests {
         /// bare `install` copies `st/mise-ls-after` over it when that exists, whose `outdated
         /// --json` prints `st/mise-outdated` and whose bare `upgrade` replaces it with
         /// `st/mise-after`. Any other upgrade or install form (`--bump`, a name) exits 65.
+        /// `--version` prints `st/mise-version` (`2026.12.0` when absent); `self-update --yes`
+        /// copies `st/mise-version-after` over it when that exists, or exits 1 with the
+        /// `st/mise-self-fail` marker.
         fn mise(&self, outdated: &str, after: &str) {
             fs::write(self.root.join("st/mise-outdated"), outdated).unwrap();
             fs::write(self.root.join("st/mise-after"), after).unwrap();
             self.script(
                 &self.bin.join("mise"),
-                "case \"$1\" in\n  ls) [ \"$2 $3\" = '--installed --json' ] || exit 65; cat \"$st/mise-ls\" 2>/dev/null || echo '{}' ;;\n  install) [ -z \"$2\" ] || exit 65; [ -f \"$st/mise-ls-after\" ] && cp \"$st/mise-ls-after\" \"$st/mise-ls\"; exit 0 ;;\n  outdated) cat \"$st/mise-outdated\" ;;\n  upgrade) [ -z \"$2\" ] || exit 65; cp \"$st/mise-after\" \"$st/mise-outdated\" ;;\n  *) exit 64 ;;\nesac",
+                "case \"$1\" in\n  --version) cat \"$st/mise-version\" 2>/dev/null || echo '2026.12.0 macos-arm64 (2026-12-01)' ;;\n  self-update) [ \"$2\" = --yes ] || exit 65; [ -f \"$st/mise-self-fail\" ] && exit 1; [ -f \"$st/mise-version-after\" ] && cp \"$st/mise-version-after\" \"$st/mise-version\"; exit 0 ;;\n  ls) [ \"$2 $3\" = '--installed --json' ] || exit 65; cat \"$st/mise-ls\" 2>/dev/null || echo '{}' ;;\n  install) [ -z \"$2\" ] || exit 65; [ -f \"$st/mise-ls-after\" ] && cp \"$st/mise-ls-after\" \"$st/mise-ls\"; exit 0 ;;\n  outdated) cat \"$st/mise-outdated\" ;;\n  upgrade) [ -z \"$2\" ] || exit 65; cp \"$st/mise-after\" \"$st/mise-outdated\" ;;\n  *) exit 64 ;;\nesac",
             );
         }
 
@@ -4584,6 +4665,9 @@ mod tests {
         assert_eq!(
             t.calls(),
             vec![
+                "mise --version".to_string(),
+                "mise self-update --yes".to_string(),
+                "mise --version".to_string(),
                 "mise ls --installed --json".to_string(),
                 "mise install".to_string(),
                 "mise ls --installed --json".to_string(),
@@ -4594,7 +4678,7 @@ mod tests {
         );
         assert!(
             preview(Updater::Mise, &t.env()).starts_with(
-                "would run mise ls --installed --json, mise install, mise outdated --json, mise upgrade"
+                "would run mise self-update --yes, mise ls --installed --json, mise install, mise outdated --json, mise upgrade"
             ),
             "{}",
             preview(Updater::Mise, &t.env())
@@ -4644,12 +4728,83 @@ mod tests {
         assert_eq!(
             t.calls(),
             vec![
+                "mise --version".to_string(),
+                "mise self-update --yes".to_string(),
+                "mise --version".to_string(),
                 "mise ls --installed --json".to_string(),
                 "mise install".to_string(),
                 "mise ls --installed --json".to_string(),
                 "mise outdated --json".to_string()
             ]
         );
+        assert_eq!(r.before.as_deref(), Some("2026.12.0"));
+        assert_eq!(r.after.as_deref(), Some("2026.12.0"));
+    }
+
+    #[test]
+    fn mise_self_update_to_a_new_version_is_updated_and_a_failed_one_still_rolls_the_tools() {
+        let t = T::new();
+        t.mise("{}", "{}");
+        fs::write(
+            t.root.join("st/mise-version-after"),
+            "2026.12.1 macos-arm64 (2026-12-02)\n",
+        )
+        .unwrap();
+        let r = run(Updater::Mise, &t.env());
+        assert_eq!(r.status, Status::Updated, "{r:?}");
+        assert_eq!(r.notes, ["mise 2026.12.0 -> 2026.12.1 self-updated"]);
+        assert_eq!(r.before.as_deref(), Some("2026.12.0"));
+        assert_eq!(r.after.as_deref(), Some("2026.12.1"));
+        // A refused self-update fails the row, and the outdated tools still upgrade.
+        let t = T::new();
+        t.mise(MISE_GO, "{}");
+        fs::write(t.root.join("st/mise-self-fail"), "").unwrap();
+        let r = run(Updater::Mise, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert!(
+            r.notes[0].starts_with("mise self-update --yes exited 1"),
+            "{r:?}"
+        );
+        assert!(
+            r.notes
+                .contains(&"go 1.27.3 -> 1.27.4 upgraded".to_string()),
+            "{r:?}"
+        );
+        assert!(
+            t.calls().contains(&"mise upgrade".to_string()),
+            "{:?}",
+            t.calls()
+        );
+        // The fake is not at ~/.local/bin/mise, so the note names the shadowing copy.
+        assert!(
+            r.notes[1].contains("a packaged mise refuses self-update"),
+            "{r:?}"
+        );
+        // With nothing outdated, a refused self-update still fails the row.
+        let t = T::new();
+        t.mise("{}", "{}");
+        fs::write(t.root.join("st/mise-self-fail"), "").unwrap();
+        let r = run(Updater::Mise, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+    }
+
+    #[test]
+    fn mise_version_unreadable_after_self_update_is_pending_and_the_tools_roll() {
+        let t = T::new();
+        t.mise(MISE_GO, "{}");
+        fs::write(t.root.join("st/mise-version-after"), "").unwrap();
+        let r = run(Updater::Mise, &t.env());
+        assert_eq!(r.status, Status::Pending, "{r:?}");
+        assert!(
+            r.notes[0].starts_with("mise self-update ran, but the new version is unknown"),
+            "{r:?}"
+        );
+        assert!(
+            r.notes
+                .contains(&"go 1.27.3 -> 1.27.4 upgraded".to_string()),
+            "{r:?}"
+        );
+        assert_eq!(r.after, None);
     }
 
     #[test]
