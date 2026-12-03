@@ -2267,7 +2267,7 @@ fn a_slow_service_probe_on_the_approved_run_keeps_the_digest() {
 fn secrets_without_a_session_are_skipped_and_the_warning_ends_stdout() {
     let l = Life::new();
     l.sign_in(false);
-    let warning = "warning: secrets skipped, no 1Password session for example-account (op whoami exited 1): life.token. Fix: unlock 1Password, then run dfm sync or dfm secrets again";
+    let warning = "warning: secrets skipped, no 1Password session for example-account (op whoami exited 1; op signin exited 1): life.token. Fix: unlock 1Password, then run dfm sync or dfm secrets again";
     let p = l.preview(&[]);
     assert_eq!(code(&p), 0, "{}\n{}", stdout(&p), stderr(&p));
     let s = stdout(&p);
@@ -3253,7 +3253,7 @@ fn a_session_that_ends_before_the_secrets_scope_names_dfm_secrets_as_the_fix() {
         "{s}"
     );
     assert!(
-        s.ends_with("result: ok\nwarning: secrets skipped, no 1Password session for example-account (op whoami exited 1): life.token. Fix: unlock 1Password, then run dfm secrets, which renders them\n"),
+        s.ends_with("result: ok\nwarning: secrets skipped, no 1Password session for example-account (op whoami exited 1; op signin exited 1): life.token. Fix: unlock 1Password, then run dfm secrets, which renders them\n"),
         "{s}"
     );
     assert_eq!(
@@ -3484,7 +3484,7 @@ fn a_blocked_secret_and_a_secret_without_a_session_are_both_warned() {
     let tail = &s[s.find("result: ok\n").unwrap()..];
     assert!(tail.contains("warning: secrets blocked: life.token"), "{s}");
     assert!(
-        tail.contains("warning: secrets skipped, no 1Password session for example-account (op whoami exited 1): life.token2"),
+        tail.contains("warning: secrets skipped, no 1Password session for example-account (op whoami exited 1; op signin exited 1): life.token2"),
         "{s}"
     );
     assert!(!l.log().contains("op inject"), "{}", l.log());

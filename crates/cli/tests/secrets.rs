@@ -41,6 +41,14 @@ const FAKE_OP: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin:$PATH
 here=$(dirname "$0")
 printf '%s | session=%s user=%s\n' "$*" "${OP_SESSION_planted:-unset}" "${USER:-none}" >> "$here/../log"
+# As the 1Password app does: `signin` authorizes when the app is unlocked. It prints a token,
+# which must never reach the manager's output.
+if [ "$1" = signin ]; then
+  [ -e "$here/../app-unlocked" ] || { echo "[ERROR] declined PLANTED-STDERR-9c4f" >&2; exit 1; }
+  touch "$here/../signed-in"
+  echo 'export OP_SESSION_planted="PLANTED-TOKEN-7a3c"'
+  exit 0
+fi
 if [ ! -e "$here/../signed-in" ]; then
   echo "[ERROR] no session PLANTED-STDERR-9c4f" >&2
   exit 1
@@ -292,14 +300,49 @@ fn without_a_session_secrets_exits_3_before_any_write_and_the_preview_still_show
     assert!(stderr(&o).contains("E_CREDENTIAL_UNAVAILABLE"));
     assert!(!fx.h(TARGET).exists());
     assert!(!fx.state().join("receipts").exists() || fx.receipts().is_empty());
-    // Only the session check ran, with the declared account. Nothing was rendered.
+    // Only the session check ran, with the declared account: `whoami`, one `signin` that the
+    // app declined, nothing else. Nothing was rendered.
     let log = fx.op_log();
     assert!(
         log.lines()
-            .all(|l| l.starts_with("whoami --account example-account |")),
+            .all(|l| l.starts_with("whoami --account example-account |")
+                || l.starts_with("signin --account example-account |")),
         "{log}"
     );
+    assert!(log.contains("signin --account example-account |"), "{log}");
+    assert!(
+        stderr(&o).contains("op whoami exited 1; op signin exited 1"),
+        "{}",
+        stderr(&o)
+    );
     assert!(!stderr(&o).contains(STDERR_MARK) && !text(&o.stdout).contains(STDERR_MARK));
+}
+
+/// DFM-90: with the 1Password app integration, `op whoami` fails in a process the app has not
+/// authorized. One `op signin` asks the app, and the render goes ahead. The token that
+/// `op signin` prints never reaches the output.
+#[test]
+fn an_app_session_that_whoami_misses_is_signed_in_once_and_renders() {
+    let fx = Fx::new();
+    fx.sign_in(false);
+    fs::write(fx.fake.path().join("app-unlocked"), "").unwrap();
+    let o = fx.preview();
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let d = digest_of(&o);
+    let o = fx.secrets(&d, &[]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(fx.h(TARGET).exists());
+    let log = fx.op_log();
+    let verbs: Vec<&str> = log
+        .lines()
+        .map(|l| l.split_whitespace().next().unwrap_or_default())
+        .collect();
+    // The preview signs in; later checks find the session.
+    assert_eq!(verbs[..3], ["whoami", "signin", "whoami"], "{log}");
+    assert_eq!(verbs.iter().filter(|v| **v == "signin").count(), 1, "{log}");
+    for out in [text(&o.stdout), stderr(&o)] {
+        assert!(!out.contains("PLANTED-TOKEN"), "{out}");
+    }
 }
 
 #[test]
