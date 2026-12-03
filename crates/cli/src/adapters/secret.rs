@@ -23,9 +23,9 @@ const WHOAMI_TIMEOUT: Duration = Duration::from_secs(30);
 /// `op signin` can wait for the owner to approve the 1Password app's prompt.
 const SIGNIN_TIMEOUT: Duration = Duration::from_secs(60);
 /// The accounts this process already ran `op signin` for. `sync` checks the session in its
-/// review, under the writer lock and after publication: only the first check asks the app, so
-/// a run shows at most one prompt per account, and a prompt approved late cannot make the
-/// locked plan differ from the reviewed one.
+/// review, under the writer lock and after publication: only the first check that finds no
+/// session asks the app, which can be a check under the lock. A run shows at most one prompt per
+/// account, and a review that found no session is not reversed by a later prompt.
 static SIGNIN_ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// `op inject` resolves each reference against the vault.
 const INJECT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -83,10 +83,10 @@ pub fn credential(runner: &Runner, account: &str) -> Result<(), Refusal> {
 
 /// Whether `op` has a session for `account`: `None` with a session, `Some(why)` without.
 ///
-/// With the 1Password app integration, the app authorizes each process tree on its own, and
+/// With the 1Password app integration, the app authorizes each session on its own, and
 /// `op whoami` does not ask it: in a new terminal it exits 1 although the app is unlocked. So a
 /// failed `op whoami` is followed by one `op signin --account <account>`, which asks the app
-/// (the app may show its prompt) and authorizes this process's later `op` calls, then by
+/// (the app may show its prompt) and authorizes the later `op` calls of this session, then by
 /// `op whoami` again, whose answer decides. A failed or unanswered `op signin` is no session.
 /// `op signin` runs at most once per account in one process ([`SIGNIN_ASKED`]). It runs in the
 /// manager's session: the app authorizes the session, so a child in a new session would not
