@@ -33,9 +33,9 @@ Prerequisites: the Rust crates build only on macOS (`platform_macos` has a `comp
 
 - Do not commit a symlink, including a `CLAUDE.md` link to this file. `bootstrap.sh install` archives the whole commit and refuses any symlink in it with `E_SOURCE_UNTRUSTED`, so `install` and `dfm self-update` fail for that commit.
 - `dfm self-update` builds `HEAD` of a local checkout, or the commit that `--commit` names. The checkout is the `--source` path, or else the path recorded in `~/.local/share/dotfiles-manager/source`.
-- Do not write to the live HOME without the owner's approval. This covers `apply`, `sync`, `secrets`, `packages`, `services`, `trial`, `adopt`, `purge`, `dfm self-update`, and `scripts/bootstrap.sh install` or `uninstall`, which switch or remove the active manager. Use the isolated HOME from `docs/authoring.md` (`--home` exists only in a `test-isolation` build).
-- Do not push, publish, or deploy live configuration without separate authorization.
+- Do not write to the live HOME without the owner's approval. This covers `apply`, `sync`, `secrets`, `packages`, `services`, `trial`, `adopt`, `purge`, `dfm self-update`, and `scripts/bootstrap.sh install` or `uninstall`, which switch or remove the active manager. For `dfm`, use the isolated HOME from `docs/authoring.md` (`--home` exists only in a `test-isolation` build). For `bootstrap.sh`, set `DFM_BOOTSTRAP_TEST=1` and `DFM_TEST_HOME` (`docs/bootstrap.md`).
+- Do not push to `main`, publish, or deploy live configuration. Push only a feature branch for a PR.
 - The examples are synthetic. Do not deploy them or put real names, accounts, or secrets in them.
-- A change to the `channel` in `rust-toolchain.toml` needs a new `[manager] toolchain` and `toolchain_tree_sha256` in `dotfiles-manager.lock` in the same commit. `docs/bootstrap.md` gives the digest procedure.
+- A change to the `channel` in `rust-toolchain.toml` needs a new `[manager] toolchain` and `toolchain_tree_sha256` in `dotfiles-manager.lock` in the same commit. `docs/bootstrap.md` gives the digest procedure. Then run `just check-shipped-toolchain`, which CI runs and `just check` does not. It needs Apple Silicon macOS and network access.
 - Kaneo project DFM holds the backlog. A requirement is complete only when its acceptance checkbox in Kaneo is checked (`docs/checklist-state.md`). Task status, PR state, and `docs/roadmap.json` do not complete it.
-- Commit messages use Conventional Commits, for example `fix(secrets): ...`.
+- Commit messages use Conventional Commits, for example `fix(secrets): ...`. `main` accepts squash merges only.
