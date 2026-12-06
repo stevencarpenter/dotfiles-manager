@@ -2,6 +2,8 @@
 //! updater, detached, and ends in exactly one status. Nothing here returns an error: a missing
 //! tool, a failed command or a stop request is a row.
 
+mod pi;
+
 use dfm_engine::proc::{End, Output, Request, Runner};
 use dfm_model::Code;
 use dfm_model::lock::{Grants, NPM_REGISTRY, git_identity, mask_userinfo, trust_command};
@@ -84,7 +86,7 @@ pub fn brew_formulae(u: Updater) -> Option<Vec<&'static str>> {
         // The skills CLI clones skill repositories with git.
         Updater::Skills => Some(vec!["mise", "node@*", "git", "openssh"]),
         Updater::Uv => Some(with_build(&["uv"])),
-        Updater::Npm => Some(with_build(&["node@*"])),
+        Updater::Npm | Updater::Pi => Some(with_build(&["node@*"])),
         Updater::Lefthook => Some(vec!["lefthook", "git"]),
         Updater::Checkouts | Updater::Codex => Some(vec!["git", "openssh"]),
         Updater::Agents
@@ -301,6 +303,7 @@ fn owner_dir(u: Updater) -> Option<&'static str> {
         Updater::Claude => Some(".local/bin"),
         Updater::Codex => Some(".codex/packages/standalone/current/bin"),
         Updater::Opencode => Some(".opencode/bin"),
+        Updater::Pi => Some(".pi/agent/bin"),
         Updater::Cargo | Updater::Rustup => Some(".cargo/bin"),
         Updater::Agents
         | Updater::Brew
@@ -383,6 +386,17 @@ fn call_ok(
     call_at(r, program, a, env, timeout, ok, None)
 }
 
+/// Credentials can appear in a URL's userinfo, query or fragment. Only this
+/// display form goes into notes. The provider still receives the original argument.
+fn display_arg(arg: &str) -> String {
+    if arg.contains("://") {
+        let url = arg.split(['?', '#']).next().unwrap_or(arg);
+        mask_userinfo(url)
+    } else {
+        arg.to_owned()
+    }
+}
+
 /// [`call_ok`], in `dir` instead of the runner's working directory when it is given
 /// ([`Runner::run_in`]).
 fn call_at(
@@ -395,13 +409,7 @@ fn call_at(
     dir: Option<&Path>,
 ) -> Result<Output, (String, bool)> {
     let what = std::iter::once(program.to_string())
-        .chain(a.iter().map(|s| {
-            if s.contains("://") {
-                mask_userinfo(s)
-            } else {
-                s.clone()
-            }
-        }))
+        .chain(a.iter().map(|s| display_arg(s)))
         .collect::<Vec<_>>()
         .join(" ");
     let req = Request {
@@ -477,6 +485,7 @@ pub fn run(u: Updater, env: &Env) -> Row {
         Updater::Go => go(d, env),
         Updater::Mise => mise(d, env),
         Updater::Npm => npm(d, env),
+        Updater::Pi => pi::update(d, env),
         Updater::Rustup => rustup(d, env),
         Updater::SideChannels => side_channels(d, env),
         Updater::Lefthook => lefthook(d, env),
@@ -656,6 +665,7 @@ pub fn second_copies(u: Updater, env: &Env) -> Vec<String> {
         | Updater::Lefthook
         | Updater::Mise
         | Updater::Npm
+        | Updater::Pi
         | Updater::Rustup
         | Updater::SideChannels
         | Updater::Skills
@@ -2591,6 +2601,13 @@ fn preview_command(u: Updater, env: &Env) -> String {
                 p.display()
             ),
             Err(e) => format!("blocked: {}", e.detail),
+        },
+        Updater::Pi => match native_runner(u, env) {
+            Ok(_) => format!(
+                "would run pi update --self, pi list and pi update --extension <source> for each user package ({})",
+                env.home.join(".pi/agent/bin/pi").display()
+            ),
+            Err(why) => format!("blocked: {why}"),
         },
         Updater::Claude | Updater::Codex | Updater::Opencode => match native_runner(u, env) {
             Ok(r) => format!(
@@ -4951,6 +4968,165 @@ mod tests {
         let r = run(Updater::Npm, &t.env());
         assert_eq!(r.status, Status::Current, "{r:?}");
         assert!(r.notes.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn pi_updates_user_packages_independently_after_updating_itself() {
+        let t = T::new();
+        let st = t.root.join("st");
+        let launcher = t.home.join(".pi/agent/bin/pi");
+        fs::write(st.join("version"), "1.7.0").unwrap();
+        fs::write(
+            st.join("list"),
+            "User packages:\n  npm:@s/tool (filtered)\n    /installed/tool\n  git:host/o/r\n",
+        )
+        .unwrap();
+        t.script(&launcher, r#"
+case "$*" in
+    --version) cat "$st/version" ;;
+    'update --self --no-approve') echo '1.8.0' > "$st/version" ;;
+    'list --no-approve') cat "$st/list" ;;
+    'update --extension npm:@s/tool --no-approve')
+        if test -f "$st/fail"; then echo 'private detail' >&2; exit 7; fi
+        echo 'npm:@s/tool is already up to date' ;;
+    'update --extension git:host/o/r --no-approve')
+        if test -f "$st/current"; then echo 'git:host/o/r is already up to date'
+        else printf 'Updating git:host/o/r...\nUpdated 1 package:\n  git:host/o/r abc1234 -> def5678\n'; fi ;;
+    *) exit 64 ;;
+esac"#);
+        let p = preview(Updater::Pi, &t.env());
+        assert!(
+            p.contains("pi update --self")
+                && p.contains("pi update --extension")
+                && p.contains(launcher.to_str().unwrap()),
+            "{p}"
+        );
+        assert!(t.calls().is_empty());
+        let row = run(Updater::Pi, &t.env());
+        assert_eq!(row.status, Status::Updated, "{row:?}");
+        assert_eq!(row.before.as_deref(), Some("1.7.0"));
+        assert_eq!(row.after.as_deref(), Some("1.8.0"));
+        assert_eq!(row.notes, ["git:host/o/r abc1234 -> def5678 upgraded"]);
+
+        fs::write(st.join("fail"), "").unwrap();
+        let row = run(Updater::Pi, &t.env());
+        assert_eq!(row.status, Status::Failed, "{row:?}");
+        assert!(
+            row.notes[0].contains("npm:@s/tool --no-approve exited 7"),
+            "{row:?}"
+        );
+        assert!(!row.notes[0].contains("private detail"));
+        assert_eq!(row.notes[1], "git:host/o/r abc1234 -> def5678 upgraded");
+
+        fs::remove_file(st.join("fail")).unwrap();
+        // A package-only update still changes the row when pi itself is current.
+        assert_eq!(run(Updater::Pi, &t.env()).status, Status::Updated);
+        fs::write(st.join("current"), "").unwrap();
+        assert_eq!(run(Updater::Pi, &t.env()).status, Status::Current);
+        fs::write(st.join("list"), "No packages installed.\n").unwrap();
+        assert_eq!(run(Updater::Pi, &t.env()).status, Status::Current);
+        fs::write(st.join("list"), "unrecognized listing\n").unwrap();
+        assert_eq!(run(Updater::Pi, &t.env()).status, Status::Failed);
+    }
+
+    #[test]
+    fn missing_managed_pi_is_blocked_even_with_another_pi_on_path() {
+        let t = T::new();
+        t.script(&t.bin.join("pi"), "exit 0");
+        assert!(preview(Updater::Pi, &t.env()).starts_with("blocked: "));
+        assert_eq!(run(Updater::Pi, &t.env()).status, Status::Blocked);
+        assert!(t.calls().is_empty());
+    }
+
+    #[test]
+    fn pi_uses_the_full_git_url_and_omits_credentials_from_package_notes() {
+        let t = T::new();
+        t.script(
+            &t.home.join(".pi/agent/bin/pi"),
+            r#"
+source='https://example-user@host/path?token=sample#extra'
+case "$1 $2" in
+    '--version ') echo '1.8.0' ;;
+    'update --self') ;;
+    'list --no-approve') printf 'User packages:\n  %s\n' "$source" ;;
+    'update --extension')
+        test "$3" = "$source" || exit 65
+        if test -f "$st/fail"; then exit 7; fi
+        printf 'Updated 1 package:\n  %s abc1234 -> def5678\n' "$3" ;;
+    *) exit 64 ;;
+esac"#,
+        );
+        let row = run(Updater::Pi, &t.env());
+        assert_eq!(row.status, Status::Updated);
+        assert_eq!(
+            row.notes,
+            ["https://[redacted]@host/path abc1234 -> def5678 upgraded"]
+        );
+        fs::write(t.root.join("st/fail"), "").unwrap();
+        let row = run(Updater::Pi, &t.env());
+        assert_eq!(row.status, Status::Failed);
+        assert!(row.notes[0].contains("https://[redacted]@host/path --no-approve exited 7"));
+        assert!(!row.notes[0].contains("example-user"));
+        assert!(!row.notes[0].contains("sample"));
+        assert!(!row.notes[0].contains("#extra"));
+    }
+
+    #[test]
+    fn pi_fails_when_an_unreadable_user_configuration_looks_like_an_empty_listing() {
+        let t = T::new();
+        t.script(
+            &t.home.join(".pi/agent/bin/pi"),
+            r#"
+case "$1" in
+    --version) echo '1.8.0' ;;
+    update) ;;
+    list)
+        echo 'Warning (package command, global settings): private detail' >&2
+        echo 'No packages installed.' ;;
+    *) exit 64 ;;
+esac"#,
+        );
+        let row = run(Updater::Pi, &t.env());
+        assert_eq!(row.status, Status::Failed);
+        assert_eq!(row.notes, ["pi list: could not load user settings"]);
+    }
+
+    #[test]
+    fn pi_records_a_failed_self_update_and_still_updates_the_packages() {
+        let t = T::new();
+        t.script(
+            &t.home.join(".pi/agent/bin/pi"),
+            r#"
+case "$*" in
+    --version) echo '1.8.0' ;;
+    'update --self --no-approve') echo 'private detail' >&2; exit 4 ;;
+    'list --no-approve') printf 'User packages:\n  npm:@s/tool\n' ;;
+    'update --extension npm:@s/tool --no-approve')
+        printf 'Updated 1 package:\n  npm:@s/tool 1.0 -> 1.1\n' ;;
+    *) exit 64 ;;
+esac"#,
+        );
+        let row = run(Updater::Pi, &t.env());
+        assert_eq!(row.status, Status::Failed, "{row:?}");
+        assert!(
+            row.notes[0].contains("pi update --self --no-approve exited 4"),
+            "{row:?}"
+        );
+        assert!(!row.notes[0].contains("private detail"), "{row:?}");
+        assert_eq!(row.notes[1], "npm:@s/tool 1.0 -> 1.1 upgraded");
+        assert_eq!(
+            t.calls(),
+            vec![
+                "pi --version".to_string(),
+                "pi update --self --no-approve".to_string(),
+                "pi list --no-approve".to_string(),
+                "pi update --extension npm:@s/tool --no-approve".to_string(),
+                "pi --version".to_string(),
+            ]
+        );
+        // The package change is the only change, so `changed` does not hide the failure.
+        assert_eq!(row.before.as_deref(), Some("1.8.0"));
+        assert_eq!(row.after.as_deref(), Some("1.8.0"));
     }
 
     const UV_LIST: &str = "a v1.0\n- a\nb v2.0\n- b\n- b-cli\n";

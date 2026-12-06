@@ -14,6 +14,7 @@ pub enum Updater {
     Mise,
     Npm,
     Opencode,
+    Pi,
     Rustup,
     SideChannels,
     Skills,
@@ -21,7 +22,7 @@ pub enum Updater {
 }
 
 impl Updater {
-    pub const ALL: [Updater; 15] = [
+    pub const ALL: [Updater; 16] = [
         Updater::Agents,
         Updater::Brew,
         Updater::Cargo,
@@ -33,6 +34,7 @@ impl Updater {
         Updater::Mise,
         Updater::Npm,
         Updater::Opencode,
+        Updater::Pi,
         Updater::Rustup,
         Updater::SideChannels,
         Updater::Skills,
@@ -52,6 +54,7 @@ impl Updater {
             Updater::Mise => "mise",
             Updater::Npm => "npm",
             Updater::Opencode => "opencode",
+            Updater::Pi => "pi",
             Updater::Rustup => "rustup",
             Updater::SideChannels => "side-channels",
             Updater::Skills => "skills",
@@ -76,9 +79,11 @@ impl Updater {
     /// "Order"). brew installs the binaries of mise, uv, npm (node), lefthook and git, and codex
     /// refreshes its plugin marketplaces with git. go and skills run through `mise exec`. cargo
     /// is the rustup proxy and links libraries from brew when it builds. agents installs from
-    /// the copy that `checkouts` pulls and runs the `uv` from brew. side-channels runs an
-    /// arbitrary recipe, so it uses every other updater. The match is exhaustive, so a new
-    /// updater does not compile until its row is written.
+    /// the copy that `checkouts` pulls and runs the `uv` from brew. pi updates its packages with
+    /// npm, its packages can supply skills, and a launcher without its own Node falls back to
+    /// the `npm` on the path. side-channels runs an arbitrary recipe, so it uses every other
+    /// updater. The match is exhaustive, so a new updater does not compile until its row is
+    /// written.
     pub fn uses(self) -> &'static [Updater] {
         match self {
             Updater::Agents => &[Updater::Brew, Updater::Checkouts],
@@ -90,6 +95,7 @@ impl Updater {
             | Updater::Npm
             | Updater::Uv => &[Updater::Brew],
             Updater::Go | Updater::Skills => &[Updater::Brew, Updater::Mise],
+            Updater::Pi => &[Updater::Brew, Updater::Npm, Updater::Skills],
             Updater::SideChannels => &Updater::ALL,
             Updater::Brew | Updater::Claude | Updater::Opencode | Updater::Rustup => &[],
         }
@@ -130,6 +136,9 @@ mod tests {
         }
         assert!(Updater::Brew.conflicts(Updater::Mise));
         assert!(Updater::Skills.conflicts(Updater::Mise));
+        assert!(Updater::Pi.conflicts(Updater::Npm));
+        assert!(Updater::Pi.conflicts(Updater::Skills));
+        assert!(Updater::Pi.conflicts(Updater::Brew));
         assert!(Updater::Cargo.conflicts(Updater::Rustup));
         assert!(Updater::Agents.conflicts(Updater::Checkouts));
         assert!(!Updater::Brew.conflicts(Updater::Rustup));

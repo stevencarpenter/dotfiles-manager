@@ -4499,6 +4499,77 @@ fn sync_runs_the_mise_rustup_uv_and_npm_updaters() {
     assert_eq!(u.upgrade_receipts().len(), 2);
 }
 
+/// The `pi` updater runs through the managed launcher at `~/.pi/agent/bin/pi`: `pi update
+/// --self`, `pi list`, then one `pi update --extension <source>` per user package. The row and
+/// the receipt name the package that moved, and a second run finds everything current.
+#[test]
+fn sync_updates_pi_and_each_user_package() {
+    let u = Up::new(r#"["pi"]"#);
+    let st = u.fake.path().join("st");
+    let launcher = u.fx.h(".pi/agent/bin/pi");
+    fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    fs::write(
+        &launcher,
+        format!(
+            r#"#!/bin/sh
+PATH=/usr/bin:/bin
+st={st}
+printf 'pi %s\n' "$*" >> "$st/log"
+case "$*" in
+  --version) cat "$st/version" ;;
+  'update --self --no-approve') echo 1.8.0 > "$st/version" ;;
+  'list --no-approve') printf 'User packages:\n  npm:@s/tool\n    /installed/tool\n' ;;
+  'update --extension npm:@s/tool --no-approve')
+    if [ -e "$st/current" ]; then echo 'npm:@s/tool is already up to date'
+    else printf 'Updated 1 package:\n  npm:@s/tool 1.0 -> 1.1\n'; touch "$st/current"; fi ;;
+  *) exit 64 ;;
+esac
+"#,
+            st = st.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(st.join("version"), "1.7.0\n").unwrap();
+    let o = u.sync(&[]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains("  pi: would run pi update --self"), "{s}");
+    assert!(s.contains("  updated pi 1.7.0 -> 1.8.0"), "{s}");
+    assert!(
+        s.contains("    note: npm:@s/tool 1.0 -> 1.1 upgraded"),
+        "{s}"
+    );
+    assert!(s.contains("  upgrade: updated=1"), "{s}");
+    let log = u.log();
+    for c in [
+        "pi --version",
+        "pi update --self --no-approve",
+        "pi list --no-approve",
+        "pi update --extension npm:@s/tool --no-approve",
+    ] {
+        assert!(log.contains(c), "{c}\n{log}");
+    }
+    let receipts = u.upgrade_receipts();
+    assert!(
+        receipts[0]["operations"][0]["upgrade"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "npm:@s/tool 1.0 -> 1.1 upgraded"),
+        "{:?}",
+        receipts[0]
+    );
+    // The second run finds pi and the package current.
+    u.clear_log();
+    let o = u.sync(&[]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains("  current pi 1.8.0"), "{s}");
+    assert!(s.contains("  upgrade: current=1"), "{s}");
+    assert_eq!(u.upgrade_receipts().len(), 2);
+}
+
 /// An `agents` fixture with real git: the install script in the bound checkout logs its call,
 /// and the working copy `~/projects/agents` is a clone of a local registry remote at `v1`, which
 /// then gets `v2`. Returns the copy and its revision.

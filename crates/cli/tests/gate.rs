@@ -24,7 +24,7 @@ fn the_isolated_build_is_enabled_for_this_run() {
     let enabled = std::hint::black_box(cfg!(feature = "test-isolation"));
     assert!(
         enabled,
-        "run scripts/check_all.sh rust-tests; a plain cargo test skips the cli and build_controls targets (use --no-fail-fast to see every other failure)"
+        "this run skipped the CLI tests that require test-isolation. Run `just check-tests` for the full suite or `cargo test --locked -p dfm-cli --features test-isolation --test gate` for this target"
     );
 }
 
@@ -542,22 +542,19 @@ const ISOLATION_NAMES: [&str; 6] = [
 fn a_plain_release_build_of_every_target_has_no_test_isolation() {
     let target = common::TempDir::new("release-graph");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let o = Command::new(cargo)
-        .current_dir(repo_root())
-        .args([
-            "build",
-            "--release",
-            "--workspace",
-            "--all-targets",
-            "--locked",
-            "--offline",
-            "--target-dir",
-        ])
-        .arg(target.path())
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let v = Command::new(target.path().join("release/dfm"))
+    let build = |args: &[&str]| {
+        let o = Command::new(&cargo)
+            .current_dir(repo_root())
+            .args(["build", "--locked", "--offline", "--target-dir"])
+            .arg(target.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    build(&["--release", "--workspace", "--all-targets"]);
+    let release_bin = target.path().join("release/dfm");
+    let v = Command::new(&release_bin)
         .arg("--version")
         .output()
         .unwrap();
@@ -569,8 +566,21 @@ fn a_plain_release_build_of_every_target_has_no_test_isolation() {
     // The isolation variables are compiled out: `width()` and `fail_from_env()` have no name to
     // read. The scan has a positive control, the isolated test binary, which must name all of
     // them, so a renamed or run-time-built variable cannot make the release scan pass vacuously.
-    let release = fs::read(target.path().join("release/dfm")).unwrap();
-    let isolated = fs::read(env!("CARGO_BIN_EXE_dfm")).unwrap();
+    let isolated_bin = if cfg!(feature = "test-isolation") {
+        Path::new(env!("CARGO_BIN_EXE_dfm")).to_owned()
+    } else {
+        build(&[
+            "-p",
+            "dfm-cli",
+            "--bin",
+            "dfm",
+            "--features",
+            "test-isolation",
+        ]);
+        target.path().join("debug/dfm")
+    };
+    let release = fs::read(&release_bin).unwrap();
+    let isolated = fs::read(&isolated_bin).unwrap();
     let names_in = |bin: &[u8]| {
         ISOLATION_NAMES
             .into_iter()
@@ -594,7 +604,6 @@ fn a_plain_release_build_of_every_target_has_no_test_isolation() {
             .output()
             .unwrap()
     };
-    let release_bin = target.path().join("release/dfm");
     let (plain, narrow) = (doctor(&release_bin, None), doctor(&release_bin, Some("20")));
     assert_eq!(plain.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&plain.stdout).contains("E_HOME_MISMATCH"));
@@ -608,7 +617,7 @@ fn a_plain_release_build_of_every_target_has_no_test_isolation() {
         "nothing was created"
     );
     let isolated_doctor = |width: Option<&str>| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_dfm"));
+        let mut c = Command::new(&isolated_bin);
         c.env_clear().args(["--home", "/a b"]);
         if let Some(w) = width {
             c.env("DFM_WIDTH", w);
@@ -627,7 +636,7 @@ fn a_plain_release_build_of_every_target_has_no_test_isolation() {
     // The release binary has no `--home` flag, so it is a usage error before anything is read
     // or written. This does not run `apply`: it proves only that the flag is absent.
     let scratch = common::TempDir::new("release-apply");
-    let o = Command::new(target.path().join("release/dfm"))
+    let o = Command::new(&release_bin)
         .env_clear()
         .env("DFM_HOME", scratch.path())
         .arg("--home")
