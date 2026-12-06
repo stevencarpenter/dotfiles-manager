@@ -79,14 +79,15 @@ impl Updater {
     /// "Order"). brew installs the binaries of mise, uv, npm (node), lefthook and git, and codex
     /// refreshes its plugin marketplaces with git. go and skills run through `mise exec`. cargo
     /// is the rustup proxy and links libraries from brew when it builds. agents installs from
-    /// the copy that `checkouts` pulls and runs the `uv` from brew. side-channels runs an
-    /// arbitrary recipe, so it uses every other updater. The match is exhaustive, so a new
-    /// updater does not compile until its row is written.
+    /// the copy that `checkouts` pulls and runs the `uv` from brew. pi updates its packages with
+    /// npm, its packages can supply skills, and a launcher without its own Node falls back to
+    /// the `npm` on the path. side-channels runs an arbitrary recipe, so it uses every other
+    /// updater. The match is exhaustive, so a new updater does not compile until its row is
+    /// written.
     pub fn uses(self) -> &'static [Updater] {
         match self {
             Updater::Agents => &[Updater::Brew, Updater::Checkouts],
             Updater::Cargo => &[Updater::Brew, Updater::Rustup],
-            Updater::Pi => &[Updater::Brew, Updater::Npm, Updater::Skills],
             Updater::Checkouts
             | Updater::Codex
             | Updater::Lefthook
@@ -94,6 +95,7 @@ impl Updater {
             | Updater::Npm
             | Updater::Uv => &[Updater::Brew],
             Updater::Go | Updater::Skills => &[Updater::Brew, Updater::Mise],
+            Updater::Pi => &[Updater::Brew, Updater::Npm, Updater::Skills],
             Updater::SideChannels => &Updater::ALL,
             Updater::Brew | Updater::Claude | Updater::Opencode | Updater::Rustup => &[],
         }

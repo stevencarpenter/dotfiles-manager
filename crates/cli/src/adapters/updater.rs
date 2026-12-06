@@ -5091,6 +5091,44 @@ esac"#,
         assert_eq!(row.notes, ["pi list: could not load user settings"]);
     }
 
+    #[test]
+    fn pi_records_a_failed_self_update_and_still_updates_the_packages() {
+        let t = T::new();
+        t.script(
+            &t.home.join(".pi/agent/bin/pi"),
+            r#"
+case "$*" in
+    --version) echo '1.8.0' ;;
+    'update --self --no-approve') echo 'private detail' >&2; exit 4 ;;
+    'list --no-approve') printf 'User packages:\n  npm:@s/tool\n' ;;
+    'update --extension npm:@s/tool --no-approve')
+        printf 'Updated 1 package:\n  npm:@s/tool 1.0 -> 1.1\n' ;;
+    *) exit 64 ;;
+esac"#,
+        );
+        let row = run(Updater::Pi, &t.env());
+        assert_eq!(row.status, Status::Failed, "{row:?}");
+        assert!(
+            row.notes[0].contains("pi update --self --no-approve exited 4"),
+            "{row:?}"
+        );
+        assert!(!row.notes[0].contains("private detail"), "{row:?}");
+        assert_eq!(row.notes[1], "npm:@s/tool 1.0 -> 1.1 upgraded");
+        assert_eq!(
+            t.calls(),
+            vec![
+                "pi --version".to_string(),
+                "pi update --self --no-approve".to_string(),
+                "pi list --no-approve".to_string(),
+                "pi update --extension npm:@s/tool --no-approve".to_string(),
+                "pi --version".to_string(),
+            ]
+        );
+        // The package change is the only change, so `changed` does not hide the failure.
+        assert_eq!(row.before.as_deref(), Some("1.8.0"));
+        assert_eq!(row.after.as_deref(), Some("1.8.0"));
+    }
+
     const UV_LIST: &str = "a v1.0\n- a\nb v2.0\n- b\n- b-cli\n";
     const UV_AFTER: &str = "a v1.0\n- a\nb v3.0\n- b\n- b-cli\n";
 
