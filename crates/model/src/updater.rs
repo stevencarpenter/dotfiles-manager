@@ -14,6 +14,7 @@ pub enum Updater {
     Mise,
     Npm,
     Opencode,
+    Pi,
     Rustup,
     SideChannels,
     Skills,
@@ -21,7 +22,7 @@ pub enum Updater {
 }
 
 impl Updater {
-    pub const ALL: [Updater; 15] = [
+    pub const ALL: [Updater; 16] = [
         Updater::Agents,
         Updater::Brew,
         Updater::Cargo,
@@ -33,6 +34,7 @@ impl Updater {
         Updater::Mise,
         Updater::Npm,
         Updater::Opencode,
+        Updater::Pi,
         Updater::Rustup,
         Updater::SideChannels,
         Updater::Skills,
@@ -52,6 +54,7 @@ impl Updater {
             Updater::Mise => "mise",
             Updater::Npm => "npm",
             Updater::Opencode => "opencode",
+            Updater::Pi => "pi",
             Updater::Rustup => "rustup",
             Updater::SideChannels => "side-channels",
             Updater::Skills => "skills",
@@ -83,6 +86,7 @@ impl Updater {
         match self {
             Updater::Agents => &[Updater::Brew, Updater::Checkouts],
             Updater::Cargo => &[Updater::Brew, Updater::Rustup],
+            Updater::Pi => &[Updater::Brew, Updater::Npm, Updater::Skills],
             Updater::Checkouts
             | Updater::Codex
             | Updater::Lefthook
@@ -130,6 +134,9 @@ mod tests {
         }
         assert!(Updater::Brew.conflicts(Updater::Mise));
         assert!(Updater::Skills.conflicts(Updater::Mise));
+        assert!(Updater::Pi.conflicts(Updater::Npm));
+        assert!(Updater::Pi.conflicts(Updater::Skills));
+        assert!(Updater::Pi.conflicts(Updater::Brew));
         assert!(Updater::Cargo.conflicts(Updater::Rustup));
         assert!(Updater::Agents.conflicts(Updater::Checkouts));
         assert!(!Updater::Brew.conflicts(Updater::Rustup));
