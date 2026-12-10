@@ -644,13 +644,19 @@ fn native(mut d: Draft, env: &Env) -> Row {
             })
         }
         Err((note, _)) => {
+            // A failed plugin step still fails the row; only the unknown version is pending.
+            let failed = marketplaces.is_some() || plugins.failed;
             if let Some(e) = marketplaces {
                 d.notes.push(e.0);
             }
             d.notes.push(format!(
                 "the update ran, but the new version is unknown: {note}"
             ));
-            d.end(Status::Pending)
+            d.end(if failed {
+                Status::Failed
+            } else {
+                Status::Pending
+            })
         }
     }
 }
@@ -669,9 +675,10 @@ struct Plugins {
 /// `claude plugin list --json` shows with an install path at user scope: `plugin update` reads
 /// the local marketplace copy and never refreshes it. A built-in plugin has no install path and
 /// is skipped. A plugin at another scope belongs to a project and is held with a note. No `--yes`
-/// is passed, so a plugin whose marketplace declares a new install command fails with Claude's
-/// reason, for the owner to confirm by hand. A failed plugin update is a note, and the other
-/// plugins still run. `Err` is a failed refresh or listing, or a stop request.
+/// is passed, so a plugin whose marketplace declares a new install command fails, for the owner to
+/// confirm by hand. Exit 1 is a failed update whose result line still carries Claude's reason
+/// ([`update_result`]). A failed plugin update is a note, and the other plugins still run.
+/// `Err` is a failed refresh or listing, or a stop request.
 fn claude_plugins(
     r: &Runner,
     env: &Env,
@@ -713,31 +720,57 @@ fn claude_plugins(
             return Err((format!("not started for {id}: the run was stopped"), true));
         }
         let a = args(&["plugin", "update", "--json", "--scope", "user", id]);
-        match call(r, claude, &a, &[], env.timeouts.long) {
+        let result = match call_ok(r, claude, &a, &[], env.timeouts.long, &[0, 1]) {
             Err(e) if e.1 => return Err(e),
-            Err((why, _)) => {
+            Err((why, _)) => Err(why),
+            Ok(o) => update_result(&o),
+        };
+        match result {
+            Ok(Some((old, new))) => {
+                notes.push(format!("{id} {old} -> {new}"));
+                p.moved = true;
+            }
+            Ok(None) => {}
+            Err(why) => {
                 notes.push(format!("{id}: {why}"));
                 p.failed = true;
-            }
-            Ok(o) => {
-                let text = String::from_utf8_lossy(&o.stdout);
-                let last = text.lines().rev().find(|l| !l.trim().is_empty());
-                let v: serde_json::Value = last
-                    .and_then(|l| serde_json::from_str(l).ok())
-                    .unwrap_or_default();
-                if v["updateOutcome"] == "updated" {
-                    let ver = |k: &str| v[k].as_str().unwrap_or("?").to_string();
-                    notes.push(format!(
-                        "{id} {} -> {}",
-                        ver("oldVersion"),
-                        ver("newVersion")
-                    ));
-                    p.moved = true;
-                }
             }
         }
     }
     Ok(p)
+}
+
+/// The result of one `claude plugin update --json`: the first stdout line that is a JSON object
+/// with `"command": "update"` (Claude can print a human line after it). `Some((old, new))` when
+/// the plugin moved, `None` when it was current. `Err` is Claude's `message`, shown with
+/// URL credentials masked and at most 300 characters, when the outcome is not `ok` or the exit
+/// is not 0, or a note when no result line was printed.
+fn update_result(out: &Output) -> Result<Option<(String, String)>, String> {
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(v) = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .find(|v| v["command"] == "update")
+    else {
+        return Err("claude plugin update --json printed no result line".into());
+    };
+    if v["outcome"] != "ok" || !matches!(out.end, End::Exited(0)) {
+        let message = v["message"].as_str().unwrap_or("no message");
+        let shown: String = message
+            .split_whitespace()
+            .map(display_arg)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(300)
+            .collect();
+        return Err(format!("update failed: {shown}"));
+    }
+    if v["updateOutcome"] != "updated" {
+        return Ok(None);
+    }
+    let ver = |k: &str| v[k].as_str().unwrap_or("?").to_string();
+    Ok(Some((ver("oldVersion"), ver("newVersion"))))
 }
 
 /// Notes for a Homebrew formula or cask of the same name as a native tool, read after every
@@ -3689,15 +3722,19 @@ mod tests {
         t.script(
             &t.home.join(".local/bin/claude"),
             r#"case "$1" in
-  --version) echo '2.1 (Claude Code)' ;;
-  update) ;;
+  --version) [ -f "$st/no-version-after" ] && [ -f "$st/updated" ] && exit 0; echo '2.1 (Claude Code)' ;;
+  update) touch "$st/updated" ;;
   plugin) case "$2" in
     marketplace) [ "$3" = update ] || exit 64; [ -f "$st/mkt-fail" ] && { echo boom >&2; exit 1; }; true ;;
     list) cat "$st/plugins" ;;
-    update) id="$6"; [ -f "$st/fail-$id" ] && { echo nope >&2; exit 1; }
-      if [ -f "$st/new-$id" ]; then printf '{"updateOutcome":"updated","oldVersion":"1.0","newVersion":"%s"}
-' "$(cat "$st/new-$id")"
-      else echo '{"updateOutcome":"up_to_date"}'; fi ;;
+    update) [ "$3 $4 $5" = '--json --scope user' ] || exit 64; id="$6"
+      if [ -f "$st/fail-$id" ]; then
+        echo '{"command":"update","outcome":"failed","message":"needs https://tok@example.com/x confirm"}'
+        echo 'X Failed to update'; exit 1
+      fi
+      [ -f "$st/garbage-$id" ] && { echo 'not json'; exit 0; }
+      if [ -f "$st/new-$id" ]; then echo "{\"command\":\"update\",\"outcome\":\"ok\",\"updateOutcome\":\"updated\",\"oldVersion\":\"1.0\",\"newVersion\":\"$(cat "$st/new-$id")\"}"
+      else echo '{"command":"update","outcome":"ok","updateOutcome":"up_to_date"}'; fi ;;
     *) exit 64 ;;
   esac ;;
   *) exit 64 ;;
@@ -3765,12 +3802,48 @@ esac"#,
         fs::write(t.root.join("st/new-b@m"), "3.0").unwrap();
         let r = run(Updater::Claude, &t.env());
         assert_eq!(r.status, Status::Failed, "{r:?}");
-        assert!(r.notes.iter().any(|n| n.starts_with("a@m: ")), "{r:?}");
+        // Claude's reason from the result line, with the URL credentials masked.
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n == "a@m: update failed: needs https://[redacted]@example.com/x confirm"),
+            "{r:?}"
+        );
         assert!(r.notes.iter().any(|n| n == "b@m 1.0 -> 3.0"), "{r:?}");
         assert!(
             !t.calls().iter().any(|c| c.contains("--yes")),
             "{:?}",
             t.calls()
+        );
+    }
+
+    #[test]
+    fn claude_plugin_update_without_a_result_line_fails_the_row() {
+        let t = T::new();
+        claude_with_plugins(&t, PLUGINS);
+        fs::write(t.root.join("st/garbage-a@m"), "").unwrap();
+        let r = run(Updater::Claude, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n == "a@m: claude plugin update --json printed no result line"),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn claude_plugin_failure_with_an_unknown_version_still_fails_the_row() {
+        let t = T::new();
+        claude_with_plugins(&t, PLUGINS);
+        fs::write(t.root.join("st/fail-a@m"), "").unwrap();
+        // The version check after the update prints nothing.
+        fs::write(t.root.join("st/no-version-after"), "").unwrap();
+        let r = run(Updater::Claude, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert!(
+            r.notes.iter().any(|n| n.contains("new version is unknown")),
+            "{r:?}"
         );
     }
 

@@ -247,7 +247,14 @@ case "$1" in
     [ -e "$st/next-{name}" ] && cp "$st/next-{name}" "$st/{name}"
     [ -e "$st/write-{name}" ] && echo changed >> "$(cat "$st/write-{name}")"
     exit 0 ;;
-  plugin) [ "$2" != list ] || echo '[]' ;;
+  plugin)
+    case "$2" in
+      list) cat "$st/plugins-{name}" 2>/dev/null || echo '[]' ;;
+      update)
+        [ -e "$st/hang-plugin-{name}" ] && {{ touch "$st/started-plugin-{name}"; exec sleep 30; }}
+        echo '{{"command":"update","outcome":"ok","updateOutcome":"up_to_date"}}' ;;
+    esac
+    exit 0 ;;
   *) exit 64 ;;
 esac
 "#,

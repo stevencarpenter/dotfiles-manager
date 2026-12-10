@@ -144,6 +144,8 @@ mod tests {
         assert!(Updater::Agents.conflicts(Updater::Checkouts));
         assert!(!Updater::Brew.conflicts(Updater::Rustup));
         assert!(!Updater::Claude.conflicts(Updater::Codex));
+        // claude refreshes its marketplaces with the git that brew installs.
+        assert!(Updater::Claude.conflicts(Updater::Brew));
         assert!(Updater::Codex.conflicts(Updater::Brew));
         assert!(!Updater::Mise.conflicts(Updater::Npm));
     }
