@@ -88,11 +88,10 @@ pub fn brew_formulae(u: Updater) -> Option<Vec<&'static str>> {
         Updater::Uv => Some(with_build(&["uv"])),
         Updater::Npm | Updater::Pi => Some(with_build(&["node@*"])),
         Updater::Lefthook => Some(vec!["lefthook", "git"]),
-        Updater::Checkouts | Updater::Codex => Some(vec!["git", "openssh"]),
+        Updater::Checkouts | Updater::Claude | Updater::Codex => Some(vec!["git", "openssh"]),
         Updater::Agents
         | Updater::Brew
         | Updater::Cargo
-        | Updater::Claude
         | Updater::Opencode
         | Updater::Rustup
         | Updater::SideChannels => None,
@@ -607,16 +606,26 @@ fn native(mut d: Draft, env: &Env) -> Row {
     ) {
         return d.stop(e);
     }
-    // Codex also refreshes its Git plugin marketplaces; a failure fails the row after the version
-    // check, and a stop request ends it as pending.
+    // Codex refreshes its Git plugin marketplaces. Claude refreshes its marketplaces and updates
+    // its user plugins ([`claude_plugins`]). A failure fails the row after the version check, and
+    // a stop request ends it as pending.
     let mut marketplaces = None;
-    if u == Updater::Codex {
-        let a = args(&["plugin", "marketplace", "upgrade"]);
-        match call(&r, u.name(), &a, &[], env.timeouts.long) {
+    let mut plugins = Plugins::default();
+    match u {
+        Updater::Codex => {
+            let a = args(&["plugin", "marketplace", "upgrade"]);
+            match call(&r, u.name(), &a, &[], env.timeouts.long) {
+                Err(e) if e.1 => return d.stop(e),
+                Err(e) => marketplaces = Some(e),
+                Ok(_) => d.notes.push("plugin marketplaces refreshed".into()),
+            }
+        }
+        Updater::Claude => match claude_plugins(&r, env, &mut d.notes) {
             Err(e) if e.1 => return d.stop(e),
             Err(e) => marketplaces = Some(e),
-            Ok(_) => d.notes.push("plugin marketplaces refreshed".into()),
-        }
+            Ok(p) => plugins = p,
+        },
+        _ => {}
     }
     match version(&r, u, env) {
         Ok(v) if marketplaces.is_some() => {
@@ -626,22 +635,142 @@ fn native(mut d: Draft, env: &Env) -> Row {
         Ok(v) => {
             let changed = d.before.as_deref() != Some(v.as_str());
             d.after = Some(v);
-            d.end(if changed {
+            d.end(if plugins.failed {
+                Status::Failed
+            } else if changed || plugins.moved {
                 Status::Updated
             } else {
                 Status::Current
             })
         }
         Err((note, _)) => {
+            // A failed plugin step still fails the row; only the unknown version is pending.
+            let failed = marketplaces.is_some() || plugins.failed;
             if let Some(e) = marketplaces {
                 d.notes.push(e.0);
             }
             d.notes.push(format!(
                 "the update ran, but the new version is unknown: {note}"
             ));
-            d.end(Status::Pending)
+            d.end(if failed {
+                Status::Failed
+            } else {
+                Status::Pending
+            })
         }
     }
+}
+
+/// What [`claude_plugins`] did to the installed plugins.
+#[derive(Default)]
+struct Plugins {
+    /// A plugin moved to another version.
+    moved: bool,
+    /// A plugin update failed; its note is already in the row.
+    failed: bool,
+}
+
+/// `claude plugin marketplace update` refreshes every marketplace. Then
+/// `claude plugin update --json --scope user <id>` runs for each plugin that
+/// `claude plugin list --json` shows with an install path at user scope: `plugin update` reads
+/// the local marketplace copy and never refreshes it. A built-in plugin has no install path and
+/// is skipped. A plugin at another scope belongs to a project and is held with a note. No `--yes`
+/// is passed, so a plugin whose marketplace declares a new install command fails, for the owner to
+/// confirm by hand. Exit 1 is a failed update whose result line still carries Claude's reason
+/// ([`update_result`]). A failed plugin update is a note, and the other plugins still run.
+/// `Err` is a failed refresh or listing, or a stop request.
+fn claude_plugins(
+    r: &Runner,
+    env: &Env,
+    notes: &mut Vec<String>,
+) -> Result<Plugins, (String, bool)> {
+    let claude = Updater::Claude.name();
+    call(
+        r,
+        claude,
+        &args(&["plugin", "marketplace", "update"]),
+        &[],
+        env.timeouts.long,
+    )?;
+    notes.push("plugin marketplaces refreshed".into());
+    let out = call(
+        r,
+        claude,
+        &args(&["plugin", "list", "--json"]),
+        &[],
+        env.timeouts.short,
+    )?;
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).map_err(|e| {
+        (
+            format!("claude plugin list --json is not a list: {e}"),
+            false,
+        )
+    })?;
+    let mut p = Plugins::default();
+    for entry in &list {
+        let (Some(id), Some(_)) = (entry["id"].as_str(), entry["installPath"].as_str()) else {
+            continue;
+        };
+        let scope = entry["scope"].as_str().unwrap_or("unknown");
+        if scope != "user" {
+            notes.push(format!("{id} held (scope {scope})"));
+            continue;
+        }
+        if dfm_engine::signal::requested().is_some() {
+            return Err((format!("not started for {id}: the run was stopped"), true));
+        }
+        let a = args(&["plugin", "update", "--json", "--scope", "user", id]);
+        let result = match call_ok(r, claude, &a, &[], env.timeouts.long, &[0, 1]) {
+            Err(e) if e.1 => return Err(e),
+            Err((why, _)) => Err(why),
+            Ok(o) => update_result(&o),
+        };
+        match result {
+            Ok(Some((old, new))) => {
+                notes.push(format!("{id} {old} -> {new}"));
+                p.moved = true;
+            }
+            Ok(None) => {}
+            Err(why) => {
+                notes.push(format!("{id}: {why}"));
+                p.failed = true;
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// The result of one `claude plugin update --json`: the first stdout line that is a JSON object
+/// with `"command": "update"` (Claude can print a human line after it). `Some((old, new))` when
+/// the plugin moved, `None` when it was current. `Err` is Claude's `message`, shown with
+/// URL credentials masked and at most 300 characters, when the outcome is not `ok` or the exit
+/// is not 0, or a note when no result line was printed.
+fn update_result(out: &Output) -> Result<Option<(String, String)>, String> {
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(v) = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .find(|v| v["command"] == "update")
+    else {
+        return Err("claude plugin update --json printed no result line".into());
+    };
+    if v["outcome"] != "ok" || !matches!(out.end, End::Exited(0)) {
+        let message = v["message"].as_str().unwrap_or("no message");
+        let shown: String = message
+            .split_whitespace()
+            .map(display_arg)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(300)
+            .collect();
+        return Err(format!("update failed: {shown}"));
+    }
+    if v["updateOutcome"] != "updated" {
+        return Ok(None);
+    }
+    let ver = |k: &str| v[k].as_str().unwrap_or("?").to_string();
+    Ok(Some((ver("oldVersion"), ver("newVersion"))))
 }
 
 /// Notes for a Homebrew formula or cask of the same name as a native tool, read after every
@@ -2614,10 +2743,12 @@ fn preview_command(u: Updater, env: &Env) -> String {
                 "would run {} {}{} ({})",
                 u.name(),
                 native_update(u),
-                if u == Updater::Codex {
-                    ", codex plugin marketplace upgrade"
-                } else {
-                    ""
+                match u {
+                    Updater::Codex => ", codex plugin marketplace upgrade",
+                    Updater::Claude => {
+                        ", claude plugin marketplace update and claude plugin update of each user plugin"
+                    }
+                    _ => "",
                 },
                 r.resolve(u.name())
                     .map(|p| p.display().to_string())
@@ -2746,7 +2877,7 @@ mod tests {
             self.script(
                 &self.home.join(rel),
                 &format!(
-                    "case \"$1\" in\n  --version) cat \"$st/{name}\" ;;\n  {update}) printf '%s' '{after}' > \"$st/{name}\" ;;\n  plugin) ;;\n  *) exit 64 ;;\nesac"
+                    "case \"$1\" in\n  --version) cat \"$st/{name}\" ;;\n  {update}) printf '%s' '{after}' > \"$st/{name}\" ;;\n  plugin) [ \"$2\" != list ] || echo '[]' ;;\n  *) exit 64 ;;\nesac"
                 ),
             );
         }
@@ -3574,11 +3705,170 @@ mod tests {
                 .any(|n| n.contains("plugin marketplace upgrade")),
             "{r:?}"
         );
-        // claude and opencode never run it.
+        // opencode never runs it.
         let t = T::new();
-        t.native(".local/bin/claude", "update", "1.0", "1.0");
-        run(Updater::Claude, &t.env());
+        t.native(".opencode/bin/opencode", "upgrade", "1.0", "1.0");
+        run(Updater::Opencode, &t.env());
         assert!(!t.log().contains("marketplace"), "{}", t.log());
+    }
+
+    /// `claude` whose `plugin list --json` prints `st/plugins`. `plugin marketplace update`
+    /// exits 1 with `st/mkt-fail`. `plugin update` of `<id>` exits 1 with `st/fail-<id>`,
+    /// reports `updated` to the version in `st/new-<id>`, else `up_to_date`.
+    fn claude_with_plugins(t: &T, plugins: &str) {
+        let st = t.root.join("st");
+        fs::create_dir_all(&st).unwrap();
+        fs::write(st.join("plugins"), plugins).unwrap();
+        t.script(
+            &t.home.join(".local/bin/claude"),
+            r#"case "$1" in
+  --version) [ -f "$st/no-version-after" ] && [ -f "$st/updated" ] && exit 0; echo '2.1 (Claude Code)' ;;
+  update) touch "$st/updated" ;;
+  plugin) case "$2" in
+    marketplace) [ "$3" = update ] || exit 64; [ -f "$st/mkt-fail" ] && { echo boom >&2; exit 1; }; true ;;
+    list) cat "$st/plugins" ;;
+    update) [ "$3 $4 $5" = '--json --scope user' ] || exit 64; id="$6"
+      if [ -f "$st/fail-$id" ]; then
+        echo '{"command":"update","outcome":"failed","message":"needs https://tok@example.com/x confirm"}'
+        echo 'X Failed to update'; exit 1
+      fi
+      [ -f "$st/garbage-$id" ] && { echo 'not json'; exit 0; }
+      if [ -f "$st/new-$id" ]; then echo "{\"command\":\"update\",\"outcome\":\"ok\",\"updateOutcome\":\"updated\",\"oldVersion\":\"1.0\",\"newVersion\":\"$(cat "$st/new-$id")\"}"
+      else echo '{"command":"update","outcome":"ok","updateOutcome":"up_to_date"}'; fi ;;
+    *) exit 64 ;;
+  esac ;;
+  *) exit 64 ;;
+esac"#,
+        );
+    }
+
+    const PLUGINS: &str = r#"[
+  {"id":"a@m","scope":"user","installPath":"/x/a"},
+  {"id":"b@m","scope":"user","installPath":"/x/b"},
+  {"id":"p@m","scope":"project","installPath":"/x/p"},
+  {"id":"core@builtin","scope":"user","installPath":null}
+]"#;
+
+    #[test]
+    fn claude_refreshes_marketplaces_then_updates_each_user_plugin() {
+        let t = T::new();
+        claude_with_plugins(&t, PLUGINS);
+        fs::write(t.root.join("st/new-a@m"), "2.0").unwrap();
+        let r = run(Updater::Claude, &t.env());
+        // The binary did not move, but a plugin did.
+        assert_eq!(r.status, Status::Updated, "{r:?}");
+        for n in [
+            "plugin marketplaces refreshed",
+            "a@m 1.0 -> 2.0",
+            "p@m held (scope project)",
+        ] {
+            assert!(r.notes.iter().any(|x| x == n), "{n}: {r:?}");
+        }
+        let calls = t.calls();
+        let at = |c: &str| calls.iter().position(|x| x == c).unwrap();
+        assert!(at("claude update") < at("claude plugin marketplace update"));
+        assert!(at("claude plugin marketplace update") < at("claude plugin list --json"));
+        assert!(
+            at("claude plugin list --json") < at("claude plugin update --json --scope user a@m")
+        );
+        at("claude plugin update --json --scope user b@m");
+        // A project plugin and a built-in plugin are never updated.
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("p@m") || c.contains("builtin")),
+            "{calls:?}"
+        );
+        assert!(
+            preview(Updater::Claude, &t.env()).contains("claude plugin marketplace update"),
+            "{}",
+            preview(Updater::Claude, &t.env())
+        );
+    }
+
+    #[test]
+    fn claude_with_no_plugin_change_is_current() {
+        let t = T::new();
+        claude_with_plugins(&t, PLUGINS);
+        let r = run(Updater::Claude, &t.env());
+        assert_eq!(r.status, Status::Current, "{r:?}");
+    }
+
+    #[test]
+    fn claude_plugin_failure_fails_the_row_and_the_others_still_run() {
+        let t = T::new();
+        claude_with_plugins(&t, PLUGINS);
+        fs::write(t.root.join("st/fail-a@m"), "").unwrap();
+        fs::write(t.root.join("st/new-b@m"), "3.0").unwrap();
+        let r = run(Updater::Claude, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        // Claude's reason from the result line, with the URL credentials masked.
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n == "a@m: update failed: needs https://[redacted]@example.com/x confirm"),
+            "{r:?}"
+        );
+        assert!(r.notes.iter().any(|n| n == "b@m 1.0 -> 3.0"), "{r:?}");
+        assert!(
+            !t.calls().iter().any(|c| c.contains("--yes")),
+            "{:?}",
+            t.calls()
+        );
+    }
+
+    #[test]
+    fn claude_plugin_update_without_a_result_line_fails_the_row() {
+        let t = T::new();
+        claude_with_plugins(&t, PLUGINS);
+        fs::write(t.root.join("st/garbage-a@m"), "").unwrap();
+        let r = run(Updater::Claude, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n == "a@m: claude plugin update --json printed no result line"),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn claude_plugin_failure_with_an_unknown_version_still_fails_the_row() {
+        let t = T::new();
+        claude_with_plugins(&t, PLUGINS);
+        fs::write(t.root.join("st/fail-a@m"), "").unwrap();
+        // The version check after the update prints nothing.
+        fs::write(t.root.join("st/no-version-after"), "").unwrap();
+        let r = run(Updater::Claude, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert!(
+            r.notes.iter().any(|n| n.contains("new version is unknown")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn claude_marketplace_failure_fails_the_row_before_any_plugin() {
+        let t = T::new();
+        claude_with_plugins(&t, PLUGINS);
+        fs::write(t.root.join("st/mkt-fail"), "").unwrap();
+        let r = run(Updater::Claude, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_eq!(r.after.as_deref(), Some("2.1 (Claude Code)"), "{r:?}");
+        assert!(
+            !t.calls().iter().any(|c| c.contains("plugin list")),
+            "{:?}",
+            t.calls()
+        );
+        // A listing that is not JSON fails the row too.
+        let t = T::new();
+        claude_with_plugins(&t, "not json");
+        let r = run(Updater::Claude, &t.env());
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert!(
+            r.notes.iter().any(|n| n.contains("plugin list --json")),
+            "{r:?}"
+        );
     }
 
     #[test]

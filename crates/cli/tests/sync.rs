@@ -5719,6 +5719,48 @@ fn assert_stopped(u: &Up, o: &Output) {
     assert_eq!(u.upgrade_receipts().len(), 1);
 }
 
+/// A stop request during one claude plugin update ends the row as pending, and no later plugin
+/// update starts.
+#[test]
+fn a_stop_during_a_claude_plugin_update_starts_no_later_plugin() {
+    let u = Up::new(r#"["claude"]"#);
+    fs::write(
+        u.st("plugins-claude"),
+        r#"[{"id":"a@m","scope":"user","installPath":"/x/a"},{"id":"b@m","scope":"user","installPath":"/x/b"}]"#,
+    )
+    .unwrap();
+    fs::write(u.st("hang-plugin-claude"), "").unwrap();
+    let child = u
+        .command(&[])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    while !u.st("started-plugin-claude").exists() {
+        assert!(
+            t0.elapsed().as_secs() < 60,
+            "the plugin update never started\n{}",
+            u.log()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let kill = Command::new("/bin/kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let o = child.wait_with_output().unwrap();
+    let s = stdout(&o);
+    assert_eq!(code(&o), 130, "{s}");
+    assert!(s.contains("  pending claude"), "{s}");
+    let log = u.log();
+    assert!(
+        log.contains("claude plugin update --json --scope user a@m"),
+        "{log}"
+    );
+    assert!(!log.contains("b@m"), "{log}");
+}
+
 #[test]
 fn updaters_that_do_not_conflict_run_at_the_same_time() {
     let u = Up::new(r#"["claude", "codex"]"#);
