@@ -76,8 +76,8 @@ impl Updater {
     }
 
     /// The updaters whose tools this one runs or whose files it reads (docs/upgrade.md,
-    /// "Order"). brew installs the binaries of mise, uv, npm (node), lefthook and git, and codex
-    /// refreshes its plugin marketplaces with git. go and skills run through `mise exec`. cargo
+    /// "Order"). brew installs the binaries of mise, uv, npm (node), lefthook and git, and claude
+    /// and codex refresh their plugin marketplaces with git. go and skills run through `mise exec`. cargo
     /// is the rustup proxy and links libraries from brew when it builds. agents installs from
     /// the copy that `checkouts` pulls and runs the `uv` from brew. pi updates its packages with
     /// npm, its packages can supply skills, and a launcher without its own Node falls back to
@@ -89,6 +89,7 @@ impl Updater {
             Updater::Agents => &[Updater::Brew, Updater::Checkouts],
             Updater::Cargo => &[Updater::Brew, Updater::Rustup],
             Updater::Checkouts
+            | Updater::Claude
             | Updater::Codex
             | Updater::Lefthook
             | Updater::Mise
@@ -97,7 +98,7 @@ impl Updater {
             Updater::Go | Updater::Skills => &[Updater::Brew, Updater::Mise],
             Updater::Pi => &[Updater::Brew, Updater::Npm, Updater::Skills],
             Updater::SideChannels => &Updater::ALL,
-            Updater::Brew | Updater::Claude | Updater::Opencode | Updater::Rustup => &[],
+            Updater::Brew | Updater::Opencode | Updater::Rustup => &[],
         }
     }
 

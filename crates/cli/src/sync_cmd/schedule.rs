@@ -121,9 +121,9 @@ mod tests {
             ),
             (
                 "a dependent waits for brew to end",
-                &[Brew, Mise, Claude],
+                &[Brew, Mise, Opencode],
                 &[
-                    Start(&[Brew, Claude]),
+                    Start(&[Brew, Opencode]),
                     Start(&[]),
                     End(Brew),
                     Start(&[Mise]),
@@ -217,14 +217,14 @@ mod tests {
             ),
             (
                 "a halt starts nothing more, and the running updaters still end",
-                &[Brew, Mise, Claude],
+                &[Brew, Mise, Opencode],
                 &[
-                    Start(&[Brew, Claude]),
+                    Start(&[Brew, Opencode]),
                     Halt,
                     Left(2),
                     End(Brew),
                     Start(&[]),
-                    End(Claude),
+                    End(Opencode),
                     Left(0),
                 ],
             ),
