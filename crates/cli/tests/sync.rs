@@ -4499,6 +4499,47 @@ fn sync_runs_the_mise_rustup_uv_and_npm_updaters() {
     assert_eq!(u.upgrade_receipts().len(), 2);
 }
 
+/// A launcher without pi's own Node finds `node` through the mise shims, which the provider
+/// path does not hold.
+#[test]
+fn pi_finds_node_through_the_mise_shims() {
+    let u = Up::new(r#"["pi"]"#);
+    let st = u.fake.path().join("st");
+    let node = u.fx.h(".local/share/mise/shims/node");
+    fs::create_dir_all(node.parent().unwrap()).unwrap();
+    fs::write(&node, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+    let launcher = u.fx.h(".pi/agent/bin/pi");
+    fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    fs::write(
+        &launcher,
+        format!(
+            r#"#!/bin/sh
+command -v node >/dev/null || exit 127
+printf 'pi %s\n' "$*" >> "{st}/log"
+case "$*" in
+  --version) echo 1.9.1 ;;
+  'update --self --no-approve') ;;
+  'list --no-approve') echo 'No packages installed.' ;;
+  *) exit 64 ;;
+esac
+"#,
+            st = st.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let o = u.sync(&[]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains("  current pi 1.9.1"), "{s}");
+    assert!(
+        u.log().contains("pi update --self --no-approve"),
+        "{}",
+        u.log()
+    );
+}
+
 /// The `pi` updater runs through the managed launcher at `~/.pi/agent/bin/pi`: `pi update
 /// --self`, `pi list`, then one `pi update --extension <source>` per user package. The row and
 /// the receipt name the package that moved, and a second run finds everything current.

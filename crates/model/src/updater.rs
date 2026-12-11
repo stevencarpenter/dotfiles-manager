@@ -96,7 +96,7 @@ impl Updater {
             | Updater::Npm
             | Updater::Uv => &[Updater::Brew],
             Updater::Go | Updater::Skills => &[Updater::Brew, Updater::Mise],
-            Updater::Pi => &[Updater::Brew, Updater::Npm, Updater::Skills],
+            Updater::Pi => &[Updater::Brew, Updater::Mise, Updater::Npm, Updater::Skills],
             Updater::SideChannels => &Updater::ALL,
             Updater::Brew | Updater::Opencode | Updater::Rustup => &[],
         }

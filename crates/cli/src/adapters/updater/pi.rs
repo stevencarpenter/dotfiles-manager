@@ -67,9 +67,17 @@ fn package(r: &Runner, env: &Env, source: &str) -> Result<Option<String>, (Strin
     ))
 }
 
+/// The mise shims, relative to HOME. The launcher runs pi's own Node when the installer put one in
+/// `~/.local/share/pi-node`; otherwise its shebang finds `node` on PATH, and a Node that only mise
+/// provides is a shim. `pi update` also runs `npm` from PATH.
+const MISE_SHIMS: &str = ".local/share/mise/shims";
+
 pub(super) fn update(mut d: Draft, env: &Env) -> Row {
     let r = match native_runner(Updater::Pi, env) {
-        Ok(r) => r,
+        Ok(mut r) => {
+            r.search_path.insert(1, env.home.join(MISE_SHIMS));
+            r
+        }
         Err(note) => {
             d.notes.push(note);
             return d.end(Status::Blocked);
