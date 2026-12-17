@@ -100,8 +100,8 @@ esac
 /// `No tools installed`. `uv tool upgrade <name>` replaces the version with the one
 /// `latest-uv` names (`2.0.0` when there is none); `uv tool install <name>` adds `1.0.0`.
 /// `uv tool install "<name> @ <source>"` writes the receipt uv would for the tool the `uv-builds`
-/// marker names: a `git` requirement `<url>?rev=<rev>` for `git+<url>@<rev>`, `<url>?rev=main-tip`
-/// for a ref-less `git+<url>`, else a `directory` one. The `nopython` marker makes a change fail as uv does when no interpreter
+/// marker names: a `git` requirement `<url>?rev=<rev>` for `git+<url>@<rev>`, `<url>` with no
+/// `?rev=` for a ref-less `git+<url>` (as uv records it), else a `directory` one. The `nopython` marker makes a change fail as uv does when no interpreter
 /// is found and downloads are off.
 const FAKE_UV: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin:$PATH
@@ -126,7 +126,7 @@ case "$2" in
       dir="$HOME/.local/share/uv/tools/$built"; mkdir -p "$dir"
       case "$src" in
         git+*@*) s=${src#git+}; req="git = \"${s%@*}?rev=${s##*@}\"" ;;
-        git+*) req="git = \"${src#git+}?rev=main-tip\"" ;;
+        git+*) req="git = \"${src#git+}\"" ;;
         file://*) req="directory = \"${src#file://}\"" ;;
         *) exit 64 ;;
       esac
@@ -935,10 +935,11 @@ fn a_git_source_installs_without_a_grant() {
 
 const ROLLING: &str = "git+https://github.com/o/r";
 
-/// A git source without a ref is the rolling form: it installs the default branch, and a
-/// receipt from the same repository at any rev is current.
+/// A git source without a ref is the rolling form: it installs the default branch, and only a
+/// receipt of the same repository without a rev is current. A receipt pinned to a tag or a
+/// commit is a source switch: `uv tool upgrade` keeps the pin, so the tool would never roll.
 #[test]
-fn a_ref_less_git_source_installs_and_any_rev_of_its_repository_is_current() {
+fn a_ref_less_git_source_installs_and_only_a_ref_less_receipt_is_current() {
     let fx = Fx::new();
     fx.with_source(ROLLING);
     let o = fx.apply(false);
@@ -950,10 +951,7 @@ fn a_ref_less_git_source_installs_and_any_rev_of_its_repository_is_current() {
     let receipt = |git: &str| {
         format!("[tool]\nrequirements = [{{ name = \"token-auditor\", git = \"{git}\" }}]\n")
     };
-    fx.uv_receipt(
-        "token-auditor",
-        &receipt("https://github.com/o/r?rev=0123456789abcdef0123456789abcdef01234567"),
-    );
+    fx.uv_receipt("token-auditor", &receipt("https://github.com/o/r"));
     let o = fx.apply(false);
     assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
     assert!(
@@ -961,6 +959,23 @@ fn a_ref_less_git_source_installs_and_any_rev_of_its_repository_is_current() {
         "{}",
         text(&o.stdout)
     );
+    assert_eq!(fx.changes().len(), 1, "{}", fx.log());
+    // The same repository pinned to a tag or a commit needs explicit approval.
+    for rev in ["2026.11.11", "0123456789abcdef0123456789abcdef01234567"] {
+        fx.uv_receipt(
+            "token-auditor",
+            &receipt(&format!("https://github.com/o/r?rev={rev}")),
+        );
+        let o = fx.preview(false);
+        let t = text(&o.stdout);
+        assert_eq!(code(&o), 3, "{rev}: {}\n{t}", stderr(&o));
+        assert!(t.contains("replace token-auditor"), "{rev}: {t}");
+        assert!(
+            t.contains(&format!("git+https://github.com/o/r@{rev}")),
+            "{rev}: {t}"
+        );
+        assert!(t.contains("--allow-adopt"), "{rev}: {t}");
+    }
     assert_eq!(fx.changes().len(), 1, "{}", fx.log());
     // Switching to a different repository needs explicit approval.
     fx.uv_receipt(
@@ -987,7 +1002,8 @@ fn the_update_rolls_a_ref_less_git_source_tool() {
     let fx = Fx::new();
     fx.with_source(ROLLING);
     fx.installed("uv", "nuv 0.5.2\ntoken-auditor 1.0.0\n");
-    let receipt = "[tool]\nrequirements = [{ name = \"token-auditor\", git = \"https://github.com/o/r?rev=main-tip\" }]\n";
+    let receipt =
+        "[tool]\nrequirements = [{ name = \"token-auditor\", git = \"https://github.com/o/r\" }]\n";
     fx.uv_receipt(
         "token-auditor",
         &format!("{receipt}[tool.options]\ncompile-bytecode = true\n"),
@@ -1041,6 +1057,45 @@ fn a_git_source_from_a_nested_source_installs_only_with_a_grant() {
     );
 }
 
+/// A ref-less source tool whose receipt pins a tag is not upgraded under the update: uv would
+/// keep the tag. The plan shows the switch to the ref-less source, which needs approval.
+#[test]
+fn the_update_replaces_a_pinned_receipt_of_a_ref_less_git_source_tool() {
+    let fx = Fx::new();
+    fx.with_source(ROLLING);
+    fx.installed("uv", "nuv 0.5.2\ntoken-auditor 1.0.0\n");
+    fx.uv_receipt(
+        "token-auditor",
+        "[tool]\nrequirements = [{ name = \"token-auditor\", git = \"https://github.com/o/r?rev=2026.11.11\" }]\n",
+    );
+    let preview = fx.preview(true);
+    let t = text(&preview.stdout);
+    assert_eq!(code(&preview), 3, "{}\n{t}", stderr(&preview));
+    assert!(t.contains("git+https://github.com/o/r@2026.11.11"), "{t}");
+    assert!(t.contains("--allow-adopt"), "{t}");
+    assert!(fx.changes().is_empty(), "{}", fx.log());
+    let o = fx.run(&[
+        "packages",
+        "--root",
+        fx.root_arg(),
+        "--update",
+        "--yes-plan",
+        &digest_of(&preview),
+        "--allow-adopt",
+        SRC,
+    ]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    let changes = fx.changes();
+    assert!(
+        changes.contains(&format!("uv tool install token-auditor @ {ROLLING}")),
+        "{changes:?}"
+    );
+    assert!(
+        !changes.iter().any(|c| c.contains("upgrade token-auditor")),
+        "{changes:?}"
+    );
+}
+
 #[test]
 fn a_ref_less_source_from_a_nested_source_does_not_roll_without_a_grant() {
     let fx = Fx::new();
@@ -1048,7 +1103,7 @@ fn a_ref_less_source_from_a_nested_source_does_not_roll_without_a_grant() {
     fx.installed("uv", "nuv 0.5.2\ntoken-auditor 1.0.0\n");
     fx.uv_receipt(
         "token-auditor",
-        "[tool]\nrequirements = [{ name = \"token-auditor\", git = \"https://github.com/o/r?rev=main-tip\" }]\n",
+        "[tool]\nrequirements = [{ name = \"token-auditor\", git = \"https://github.com/o/r\" }]\n",
     );
     let module = fs::read_to_string(fx.root.join("base/modules/extra/module.toml")).unwrap();
     common::nest_extra(&fx.root, &module);

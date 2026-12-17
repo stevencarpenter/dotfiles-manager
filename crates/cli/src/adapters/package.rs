@@ -1111,14 +1111,11 @@ enum InstalledUvSource {
 }
 
 impl InstalledUvSource {
+    /// The receipt names exactly the declared source. For the ref-less form that is a receipt
+    /// without `?rev=`: `uv tool upgrade` keeps a recorded tag or commit, so a pinned receipt
+    /// under a rolling declaration would never advance.
     fn matches(&self, want: &UvSource) -> bool {
-        let Self::Direct(got) = self else {
-            return false;
-        };
-        match (got, want) {
-            (UvSource::Git { url: old, .. }, UvSource::Git { url, rev: None }) => old == url,
-            _ => got == want,
-        }
+        matches!(self, Self::Direct(got) if got == want)
     }
 
     fn label(&self) -> String {
