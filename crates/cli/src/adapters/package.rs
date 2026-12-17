@@ -1079,7 +1079,7 @@ pub(crate) fn uv_source_probe(
     };
     let source = checked_source(r, cx)?;
     let may_upgrade = updating && matches!(source, UvSource::Git { rev: None, .. });
-    let current = match installed_uv_source(&runner.home, &pkg, (!may_upgrade).then_some(&source)) {
+    let current = match installed_uv_source(&runner.home, &pkg, &source, !may_upgrade) {
         Ok(s) => s,
         Err(why) => return Ok(PackageState::Unknown(why)),
     };
@@ -1142,7 +1142,8 @@ impl UvSource {
 fn installed_uv_source(
     home: &Path,
     pkg: &str,
-    acceptable_with_options: Option<&UvSource>,
+    desired: &UvSource,
+    options_ok: bool,
 ) -> Result<Option<InstalledUvSource>, String> {
     let dir = home.join(".local/share/uv/tools").join(uv_norm(pkg));
     match std::fs::symlink_metadata(&dir) {
@@ -1211,11 +1212,27 @@ fn installed_uv_source(
     if origins.next().is_some() {
         return Err(unknown());
     }
-    if !acceptable_with_options.is_some_and(|desired| source.matches(desired))
-        && tool
-            .get("options")
-            .is_some_and(|v| !v.as_table().is_some_and(|t| t.is_empty()))
-    {
+    let has_options = tool
+        .get("options")
+        .is_some_and(|v| !v.as_table().is_some_and(|t| t.is_empty()));
+    if has_options && !(options_ok && source.matches(desired)) {
+        // A pin of the declared rolling repository is the one mismatch with a known fix, so
+        // the refusal names it instead of the generic one.
+        if let (
+            InstalledUvSource::Direct(UvSource::Git {
+                url: old,
+                rev: Some(_),
+            }),
+            UvSource::Git { url, rev: None },
+        ) = (&source, desired)
+            && old == url
+        {
+            let want = desired.label();
+            return Err(format!(
+                "the uv receipt pins {pkg} to {} and records install options that a source switch would not show; reinstall it from the declared source with `uv tool install --force \"{pkg} @ {want}\"`",
+                source.label()
+            ));
+        }
         return Err(unknown());
     }
     Ok(Some(source))
@@ -2637,15 +2654,35 @@ mod tests {
         receipt(
             r#"{ name = "token-auditor" }, { name = "helper", git = "https://github.com/o/r?rev=1.0.0" }"#,
         );
-        assert!(installed_uv_source(&home, "token-auditor", Some(&source)).is_err());
+        assert!(installed_uv_source(&home, "token-auditor", &source, true).is_err());
         // The tool from the source, under a name uv spells another way.
         receipt(r#"{ name = "Token_Auditor", git = "https://github.com/o/r?rev=1.0.0" }"#);
         assert!(
-            installed_uv_source(&home, "token-auditor", Some(&source))
+            installed_uv_source(&home, "token-auditor", &source, true)
                 .unwrap()
                 .unwrap()
                 .matches(&source)
         );
+        // The same receipt under the rolling form: a pin with options names the reinstall, in
+        // both modes.
+        let rolling = UvSource::Git {
+            url: "https://github.com/o/r".into(),
+            rev: None,
+        };
+        for options_ok in [true, false] {
+            let why =
+                installed_uv_source(&home, "token-auditor", &rolling, options_ok).unwrap_err();
+            assert!(
+                why.contains("pins token-auditor to git+https://github.com/o/r@1.0.0"),
+                "{why}"
+            );
+            assert!(
+                why.contains(
+                    "uv tool install --force \"token-auditor @ git+https://github.com/o/r\""
+                ),
+                "{why}"
+            );
+        }
         std::fs::remove_dir_all(&home).unwrap();
     }
 

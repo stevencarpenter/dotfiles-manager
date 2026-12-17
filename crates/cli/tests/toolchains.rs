@@ -948,6 +948,22 @@ fn a_ref_less_git_source_installs_and_only_a_ref_less_receipt_is_current() {
         fx.changes(),
         [format!("uv tool install token-auditor @ {ROLLING}")]
     );
+    // The receipt the install wrote, read back as is: uv records no rev for this form.
+    let written = fs::read_to_string(
+        fx.home
+            .path()
+            .join(".local/share/uv/tools/token-auditor/uv-receipt.toml"),
+    )
+    .unwrap();
+    assert!(!written.contains("?rev="), "{written}");
+    let o = fx.apply(false);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), text(&o.stdout));
+    assert!(
+        text(&o.stdout).contains(&format!("current {SRC}")),
+        "{}",
+        text(&o.stdout)
+    );
+    assert_eq!(fx.changes().len(), 1, "{}", fx.log());
     let receipt = |git: &str| {
         format!("[tool]\nrequirements = [{{ name = \"token-auditor\", git = \"{git}\" }}]\n")
     };
@@ -1055,6 +1071,30 @@ fn a_git_source_from_a_nested_source_installs_only_with_a_grant() {
         fx.changes(),
         [format!("uv tool install token-auditor @ {GIT}")]
     );
+}
+
+/// A pinned receipt with install options under the ref-less form is not switched, since the
+/// plan would not show the options; the refusal names the reinstall in both modes.
+#[test]
+fn a_pinned_receipt_with_options_of_a_ref_less_git_source_names_the_reinstall() {
+    let fx = Fx::new();
+    fx.with_source(ROLLING);
+    fx.installed("uv", "nuv 0.5.2\ntoken-auditor 1.0.0\n");
+    fx.uv_receipt(
+        "token-auditor",
+        "[tool]\nrequirements = [{ name = \"token-auditor\", git = \"https://github.com/o/r?rev=2026.11.11\" }]\n[tool.options]\ncompile-bytecode = true\n",
+    );
+    for update in [false, true] {
+        let o = fx.preview(update);
+        let t = format!("{}{}", text(&o.stdout), stderr(&o));
+        assert_eq!(code(&o), 3, "{update}: {t}");
+        assert!(
+            t.contains("pins token-auditor to git+https://github.com/o/r@2026.11.11"),
+            "{update}: {t}"
+        );
+        assert!(t.contains("uv tool install --force"), "{update}: {t}");
+    }
+    assert!(fx.changes().is_empty(), "{}", fx.log());
 }
 
 /// A ref-less source tool whose receipt pins a tag is not upgraded under the update: uv would
