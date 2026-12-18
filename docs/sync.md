@@ -115,19 +115,26 @@ ref = "refs/heads/main"                           # the tracking ref; no commit:
                                                   # path defaults to "." (the root checkout)
 
 [[sources]]
+id = "base"
+kind = "git"
+origin = "https://github.com/example/dotfiles"
+ref = "refs/heads/main"                           # no commit: tracks the head of ref
+path = "base"                                     # a nested checkout inside the root
+
+[[sources]]
 id = "work"
 kind = "git"
 origin = "ssh://git@github.com/example/work-modules"
 ref = "refs/heads/main"
 commit = "<40 hex>"                               # exact: must be reachable from ref
-path = "base/work"                                # a nested checkout inside the root
+path = "vendor/work"
 ```
 
 - The **root source** (`path = "."`, exactly one) is the **tracking** source. It holds the lock, so it carries no `commit`: sync advances it to the head of `ref`. A root entry with a `commit` is `E_MANIFEST_INVALID`.
-- A **nested source** (any other `path`) is an **exact** pin. `commit` is required, must be reachable from `ref` in the fetched history, and is what gets checked out. Sync never changes the pin or writes the lock. `update` (DFM-31, not built) is to advance pins.
+- A **nested source** (any other `path`) is **tracking** when it has no `commit`: each sync fetches `ref` and fast-forwards the checkout to its head, as for the root. With `commit` it is **exact**: the commit must be reachable from `ref` in the fetched history, and it is what gets checked out. Sync never changes a pin or writes the lock. A nested source that an external bundle takes from another repository (the owner's public dotfiles as `base`) is usually tracking, so the newest commit of its branch reaches the host with each `dfm sync`.
 - Paths are compared after the APFS case fold (`dfm_model::fold`). Two paths that differ only by case are a duplicate, and a path under a case alias of another source lies inside it. Both are `E_MANIFEST_INVALID`. Unicode normalization forms are not folded (docs/planner.md, known limits).
 - **The fetched root's lock decides the nested sources.** Sync reads the live lock for the root entry only, fetches the root, then reads the lock at the fetched revision (for a checkout ahead of its ref, at its HEAD) for the nested entries. The fetched lock must name the same origin and ref for the root, else `E_SOURCE_UNTRUSTED`: a source may not redirect itself.
-- A nested checkout is a git checkout with its own `.git` at `<root>/<path>`. Every component of `path` that already exists, under the root and under the staged copy, must be a real directory. A symlink is `E_SOURCE_ESCAPE`, anything else is `E_CONFLICT`. The loader refuses a `.git` below a source root (docs/resolver.md, item 8), so the bundle that the profile names must exclude it: `[sources] exclude = ["base/work/.git"]`.
+- A nested checkout is a git checkout with its own `.git` at `<root>/<path>`. Every component of `path` that already exists, under the root and under the staged copy, must be a real directory. A symlink is `E_SOURCE_ESCAPE`, anything else is `E_CONFLICT`. The loader refuses a `.git` below a source root (docs/resolver.md, item 8), so the bundle that the profile names must exclude it: `[sources] exclude = ["base/.git", "vendor/work/.git"]`.
 - A lock that carries `tree` is refused (`E_MANIFEST_INVALID`), because this build does not compare it.
 - A lock without `[[sources]]` is `E_MANIFEST_INVALID`, exit 3. Only `kind = "git"` is supported.
 
@@ -138,7 +145,7 @@ path = "base/work"                                # a nested checkout inside the
    - The checkout at `--root` is copied as it is (dirty, untracked and ignored files, nested checkouts, `.git`) into `<cache dir>/staging/<pid>-<start>`. The directory is a real directory owned by the user, mode 0700, and is removed when the run ends. The run holds a lock file inside it.
    - Only the run that holds the writer lock (step 5) removes sibling `<pid>-<start>` directories whose lock nobody holds. A review pass removes only its own.
    - In the copy: `git fetch` of the root's ref from its origin, then `git merge --ff-only` to the fetched head.
-   - The fetched lock is read from the copy. Every nested origin is checked against the grants (exit 3 before any nested fetch when one is missing). Each nested source is fetched and fast-forwarded to its pin, or checked out fresh when the checkout does not exist yet.
+   - The fetched lock is read from the copy. Every nested origin is checked against the grants (exit 3 before any nested fetch when one is missing). Each nested source is fetched and fast-forwarded to the head of its ref (tracking) or to its pin (exact), or checked out fresh when the checkout does not exist yet.
    - **A checkout ahead of its ref is current.** When a checkout's HEAD already holds the fetched head or the pin under local commits (a branch with unpushed work), sync does not move it. Sync never moves a checkout back. Its digest line has old = new = HEAD, publication leaves it where it is, and the configuration is applied from the checkout as it is.
    - What git refuses in the copy, it would refuse in the user's checkout: divergence (`Not possible to fast-forward`), a local change to a file the update changes, an untracked file the update would create, including an ignored file. The refusal is `E_CONFLICT`, exit 3, with git's own lines. The user's checkout is not touched.
 3. **The plan and the sync digest.** The staged copy is resolved and planned as the tree `--root` will hold after publication, as one combined plan over the four parts: config, packages, secrets, services. The packages and services plans probe their providers read-only first, as their commands do. Then the secrets session check runs (see "The four scopes"). The sources are read from the copy, and link targets and the plan's `source:` line name `--root`. A HOME link whose absolute target is inside `--root` is observed with the kind of the file the copy holds at that place (file, directory, other or dangling), because publication makes the link resolve to it. A link whose source the update deletes is dangling in the review and after publication, so its removal does not go stale. The **sync digest** is the SHA-256 of one line for the combined plan (`plan sync <plan digest>`), one line for the upgrade mode (`upgrade true` or `upgrade false`), one line per skipped secret resource (`skip secrets <resource>`) and one line per source (`source id origin ref old branch new`). A change in the plan changes it. It covers the commits that publication moves between, not only the tree they produce: a commit that changes only files outside the scoped roots leaves the plan digest unchanged. The preview prints each scope under a `scope:` heading with its own operations (the `not_in_scope` ones belong to another scope), then the one `plan digest:` line. Then, for the operations that will run (the excluded ones left out), the machine check, the plan blockers, the gates that need no write, the approval ids and the journal capacity are checked once with the code `apply` uses before its lock (`apply_cmd::check_before_lock`). A sync whose operations do not fit the journal is refused with `E_LIMIT_EXCEEDED` before publication. `--preview` ends here with exit 0 and the sync digest.
@@ -216,7 +223,7 @@ A non-empty `.git/info/attributes`, `.git/info/grafts` or `.git/shallow` is also
 | Question | Choice |
 | --- | --- |
 | Where sources are declared | The `[[sources]]` of `dotfiles-manager.lock` at `--root`, plus `path` (where a nested checkout lives, default `.`). The binding's `origins` field stays unsupported. |
-| Tracking versus exact | By position: the root source tracks (no `commit`), every nested source is exact (`commit` required). |
+| Tracking versus exact | By `commit`: a source without one tracks the head of its ref, a source with one is exact. The root must track, because it holds the lock. |
 | Which lock names the nested sources | The fetched root revision's lock. The live lock's nested entries are ignored. The root entry must match between the two. |
 | Trust without an interactive prompt | No prompt exists. `--trust-origin <origin>` is the explicit grant: it names the origin, is refused with `--preview`, and `--yes-plan` never grants. A grant may be written for an origin that no lock names yet. It has no effect until a lock names it. |
 | Grant record | `state/grants.json` (state schema 2): `{origin, grant_id, granted_at}` in `origins`, and `{package, grant_id, granted_at}` in the optional `packages` for an `npm:` identity, replaced atomically under the writer lock between a `grant-origin` journal `intent` (op id = the grant id, resource = the origin, no recovery outputs) and its `done` entry. The grants are read again under the lock before an origin is tested or added, so two concurrent `--trust-origin` runs cannot overwrite each other's grant (tested with the `sync-before-grant-lock` failpoint). A run that dies in between leaves the intent open, which `doctor`, `status` and `state recover` report. |
