@@ -118,15 +118,15 @@ ref = "refs/heads/main"                                # the tracking ref; no co
 id = "base"
 kind = "git"
 origin = "https://github.com/example/dotfiles"
-ref = "refs/heads/main"                           # no commit: tracks the head of ref
-path = "base"                                     # a nested checkout inside the root
+ref = "refs/heads/main"                                # no commit: tracks the head of ref
+path = "base"                                          # a nested checkout inside the root
 
 [[sources]]
 id = "tools"
 kind = "git"
 origin = "ssh://git@github.com/example/team-modules"
 ref = "refs/heads/main"
-commit = "<40 hex>"                               # exact: must be reachable from ref
+commit = "<40 hex>"                                    # exact: must be reachable from ref
 path = "vendor/team"
 ```
 
