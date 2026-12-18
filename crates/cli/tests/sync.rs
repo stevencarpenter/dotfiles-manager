@@ -951,6 +951,30 @@ fn a_change_between_preview_and_approval_is_stale_and_publishes_nothing() {
 }
 
 #[test]
+fn a_tracking_nested_ref_that_moves_after_the_preview_is_stale() {
+    let fx = Fx::new();
+    let (ext, first) = fx.add_ext_with(false);
+    fx.trust(&ext.origin());
+    let o = fx.sync_approved();
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let nested = fx.root.join("base/ext");
+    put(&ext.seed, "modules/work/files/profile", "work=2\n");
+    ext.push("second");
+    let p = fx.preview();
+    assert_eq!(code(&p), 0, "{}\n{}", stdout(&p), stderr(&p));
+    put(&ext.seed, "modules/work/files/profile", "work=3\n");
+    ext.push("third");
+    let o = fx.sync(&digest_of(&p));
+    assert_eq!(code(&o), 3, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("E_PLAN_STALE"), "{}", stderr(&o));
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), first);
+    assert_eq!(
+        fs::read_to_string(fx.h(".config/work/profile")).unwrap(),
+        "work=1\n"
+    );
+}
+
+#[test]
 fn a_fetch_that_cannot_read_its_remote_blocks_before_anything_is_published() {
     if common::is_root() {
         common::skip("root can read an unreadable remote");

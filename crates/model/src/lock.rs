@@ -80,7 +80,7 @@ impl Lock {
         self.sources.first()
     }
 
-    /// The nested (exact) sources, by path.
+    /// The nested sources, tracking or exact, by path.
     pub fn nested(&self) -> &[LockSource] {
         self.sources.get(1..).unwrap_or_default()
     }
