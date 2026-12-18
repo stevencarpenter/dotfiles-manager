@@ -108,9 +108,9 @@ After the scopes, also after "nothing to change", `sync` runs the updaters the p
 
 ```toml
 [[sources]]
-id = "dotfiles"
+id = "work"
 kind = "git"
-origin = "https://github.com/example/dotfiles"   # canonical form, see below
+origin = "ssh://git@github.com/example/work-dotfiles"   # canonical form, see below
 ref = "refs/heads/main"                           # the tracking ref; no commit: the root tracks
                                                   # path defaults to "." (the root checkout)
 
@@ -122,19 +122,19 @@ ref = "refs/heads/main"                           # no commit: tracks the head o
 path = "base"                                     # a nested checkout inside the root
 
 [[sources]]
-id = "work"
+id = "tools"
 kind = "git"
-origin = "ssh://git@github.com/example/work-modules"
+origin = "ssh://git@github.com/example/team-modules"
 ref = "refs/heads/main"
 commit = "<40 hex>"                               # exact: must be reachable from ref
-path = "vendor/work"
+path = "vendor/team"
 ```
 
 - The **root source** (`path = "."`, exactly one) is the **tracking** source. It holds the lock, so it carries no `commit`: sync advances it to the head of `ref`. A root entry with a `commit` is `E_MANIFEST_INVALID`.
 - A **nested source** (any other `path`) is **tracking** when it has no `commit`: each sync fetches `ref` and fast-forwards the checkout to its head, as for the root. With `commit` it is **exact**: the commit must be reachable from `ref` in the fetched history, and it is what gets checked out. Sync never changes a pin or writes the lock. A nested source that an external bundle takes from another repository (the owner's public dotfiles as `base`) is usually tracking, so the newest commit of its branch reaches the host with each `dfm sync`.
 - Paths are compared after the APFS case fold (`dfm_model::fold`). Two paths that differ only by case are a duplicate, and a path under a case alias of another source lies inside it. Both are `E_MANIFEST_INVALID`. Unicode normalization forms are not folded (docs/planner.md, known limits).
 - **The fetched root's lock decides the nested sources.** Sync reads the live lock for the root entry only, fetches the root, then reads the lock at the fetched revision (for a checkout ahead of its ref, at its HEAD) for the nested entries. The fetched lock must name the same origin and ref for the root, else `E_SOURCE_UNTRUSTED`: a source may not redirect itself.
-- A nested checkout is a git checkout with its own `.git` at `<root>/<path>`. Every component of `path` that already exists, under the root and under the staged copy, must be a real directory. A symlink is `E_SOURCE_ESCAPE`, anything else is `E_CONFLICT`. The loader refuses a `.git` below a source root (docs/resolver.md, item 8), so the bundle that the profile names must exclude it: `[sources] exclude = ["base/.git", "vendor/work/.git"]`.
+- A nested checkout is a git checkout with its own `.git` at `<root>/<path>`. Every component of `path` that already exists, under the root and under the staged copy, must be a real directory. A symlink is `E_SOURCE_ESCAPE`, anything else is `E_CONFLICT`. The loader refuses a `.git` below a source root (docs/resolver.md, item 8), so the bundle that the profile names must exclude it: `[sources] exclude = ["base/.git", "vendor/team/.git"]`.
 - A lock that carries `tree` is refused (`E_MANIFEST_INVALID`), because this build does not compare it.
 - A lock without `[[sources]]` is `E_MANIFEST_INVALID`, exit 3. Only `kind = "git"` is supported.
 
@@ -250,5 +250,5 @@ A non-empty `.git/info/attributes`, `.git/info/grafts` or `.git/shallow` is also
 - **A brew service whose formula the same run installs.** It is blocked (`Missing`) in the review and starts at the next sync. Only a definition or configuration file that the configuration part publishes gives a service a `produced-by:` prerequisite.
 - **Probe cost.** A run probes the packages and services providers three times: in the review, under the lock before publication, and for the published tree. The engine probes again before an install.
 - **Receipts.** The sync receipt records the approved outer digest, scoped path identity, and confirmed Git commit for each source. Existing checkouts also record their previous commit. Source-only changes write the same receipt. A failure after publication records the confirmed sources even when no scope ran. The grant is in the journal and `grants.json`, not in a receipt (`origin_grants[]` waits for the sync receipt of DFM-31, a `shortcut` in `sync_cmd.rs`). `doctor` has no row for an unreceipted grant.
-- **Nested checkout branches.** A new nested checkout is created detached at its pin. An existing one is fast-forwarded on whatever HEAD it has, so a branch moves with it.
+- **Nested checkout branches.** A new nested checkout is created detached, at its pin (exact) or at the head of its ref (tracking). An existing one is fast-forwarded on whatever HEAD it has, so a branch moves with it. A tracking checkout stays detached unless the owner checks out a branch, so a local commit there makes it ahead of its ref (current, not moved), and a later upstream commit makes it diverge (`E_CONFLICT`).
 - **Evidence scope.** Tests use the `test-isolation` build, a temporary HOME, `file://` bare remotes and `/usr/bin/git`. No test runs an `https` or `ssh` fetch or a GitHub origin. The DFM-70 commit message records a `dfm sync` run against the live `~/.dotfiles` on the personal M5 on 2026-10-24.

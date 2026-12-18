@@ -1095,6 +1095,27 @@ fn a_nested_source_without_a_commit_follows_the_head_of_its_ref() {
         "{}",
         stdout(&o)
     );
+    // A local commit on top of the head is kept: the source is current at it, not moved back.
+    put(&nested, "modules/work/files/profile", "work=local\n");
+    git(&nested, &["commit", "-q", "-am", "local work"]);
+    let mine = git(&nested, &["rev-parse", "HEAD"]);
+    let o = fx.sync_approved();
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains(&format!(
+            "published: src1 current at {mine} (ahead of {second})"
+        )),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), mine);
+    // An upstream commit then diverges from it: sync refuses and leaves the checkout alone.
+    put(&ext.seed, "modules/work/files/other", "x\n");
+    ext.push("ext advances again");
+    let o = fx.preview();
+    assert_eq!(code(&o), 3, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("E_CONFLICT"), "{}", stderr(&o));
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), mine);
 }
 
 #[test]

@@ -45,7 +45,8 @@ fn root_path() -> String {
 /// One `[[sources]]` entry. The root source (`path = "."`) holds the lock, so it carries no
 /// `commit` and advances to the head of `ref`. A nested source lives at `path` inside the root
 /// checkout. Without `commit` it tracks too: sync advances it to the head of `ref`. With
-/// `commit` it is exact: the commit must be reachable from `ref` and is what gets checked out. `tree`, when present, is the recomputed tree digest the checkout must have.
+/// `commit` it is exact: the commit must be reachable from `ref` and is what gets checked out.
+/// `tree`, when present, is the recomputed tree digest the checkout must have.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockSource {
