@@ -110,9 +110,9 @@ After the scopes, also after "nothing to change", `sync` runs the updaters the p
 [[sources]]
 id = "work"
 kind = "git"
-origin = "ssh://git@github.com/example/work-dotfiles"   # canonical form, see below
-ref = "refs/heads/main"                           # the tracking ref; no commit: the root tracks
-                                                  # path defaults to "." (the root checkout)
+origin = "ssh://git@github.com/example/work-dotfiles"  # canonical form, see below
+ref = "refs/heads/main"                                # the tracking ref; no commit: the root tracks
+                                                       # path defaults to "." (the root checkout)
 
 [[sources]]
 id = "base"
@@ -131,7 +131,7 @@ path = "vendor/team"
 ```
 
 - The **root source** (`path = "."`, exactly one) is the **tracking** source. It holds the lock, so it carries no `commit`: sync advances it to the head of `ref`. A root entry with a `commit` is `E_MANIFEST_INVALID`.
-- A **nested source** (any other `path`) is **tracking** when it has no `commit`: each sync fetches `ref` and fast-forwards the checkout to its head, as for the root. With `commit` it is **exact**: the commit must be reachable from `ref` in the fetched history, and it is what gets checked out. Sync never changes a pin or writes the lock. A nested source that an external bundle takes from another repository (the owner's public dotfiles as `base`) is usually tracking, so the newest commit of its branch reaches the host with each `dfm sync`.
+- A **nested source** (any other `path`) is **tracking** when it has no `commit`: each sync fetches `ref` and fast-forwards the checkout to its head, as for the root. With `commit` it is **exact**: the commit must be reachable from `ref` in the fetched history, and it is what gets checked out. Sync never changes a pin or writes the lock. A nested source that an external bundle takes from another repository (the owner's public dotfiles as `base`) is usually tracking, so the newest commit of its branch reaches the host with each `dfm sync`. What such a source declares counts as declared by a nested source: its `uv-tool/v1` sources, `git-checkout/v1` urls and backend-qualified `mise/v1` names each need a grant on that host, and a `path:` source from it is refused (see "Source identities").
 - Paths are compared after the APFS case fold (`dfm_model::fold`). Two paths that differ only by case are a duplicate, and a path under a case alias of another source lies inside it. Both are `E_MANIFEST_INVALID`. Unicode normalization forms are not folded (docs/planner.md, known limits).
 - **The staged root's lock decides the nested sources.** Sync reads the live lock for the root entry only, fetches the root into the staged copy and fast-forwards it, then reads the lock from that copy for the nested entries. The copy holds the fetched revision (for a checkout ahead of its ref, its HEAD) plus any uncommitted edit of the live checkout that the fast-forward keeps, so a local edit to the lock takes effect on this host at once; only a committed and pushed lock reaches other hosts. The staged lock must name the same origin and ref for the root, else `E_SOURCE_UNTRUSTED`: a source may not redirect itself.
 - A nested checkout is a git checkout with its own `.git` at `<root>/<path>`. Every component of `path` that already exists, under the root and under the staged copy, must be a real directory. A symlink is `E_SOURCE_ESCAPE`, anything else is `E_CONFLICT`. The loader refuses a `.git` below a source root (docs/resolver.md, item 8), so the bundle that the profile names must exclude it: `[sources] exclude = ["base/.git", "vendor/team/.git"]`.
