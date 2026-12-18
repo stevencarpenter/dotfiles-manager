@@ -42,10 +42,11 @@ fn root_path() -> String {
     ROOT_PATH.into()
 }
 
-/// One `[[sources]]` entry. The root source (`path = "."`) is the tracking source: it holds the
-/// lock, so it carries no `commit` and advances to the head of `ref`. A nested source carries
-/// an exact `commit`, which must be reachable from `ref`, and lives at `path` inside the root
-/// checkout. `tree`, when present, is the recomputed tree digest the checkout must have.
+/// One `[[sources]]` entry. The root source (`path = "."`) holds the lock, so it carries no
+/// `commit` and advances to the head of `ref`. A nested source lives at `path` inside the root
+/// checkout. Without `commit` it tracks too: sync advances it to the head of `ref`. With
+/// `commit` it is exact: the commit must be reachable from `ref` and is what gets checked out.
+/// `tree`, when present, is the recomputed tree digest the checkout must have.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockSource {
@@ -79,7 +80,7 @@ impl Lock {
         self.sources.first()
     }
 
-    /// The nested (exact) sources, by path.
+    /// The nested sources, tracking or exact, by path.
     pub fn nested(&self) -> &[LockSource] {
         self.sources.get(1..).unwrap_or_default()
     }
@@ -337,7 +338,7 @@ pub fn mask_userinfo(origin: &str) -> String {
 impl Lock {
     /// Parses the lock and validates its `[[sources]]`. A lock without sources is valid and has
     /// nothing to sync. Exactly one source may be the root (`path = "."`), and it must carry no
-    /// `commit`; every nested source must carry one.
+    /// `commit`. A nested source tracks its ref without one and is exact with one.
     pub fn parse(bytes: &[u8], allow_file: bool) -> Result<Lock, Refusal> {
         if bytes.len() > MAX_BYTES {
             return Err(Refusal::new(
@@ -400,8 +401,6 @@ impl Lock {
                         "the root source tracks its ref and carries no commit".into()
                     ));
                 }
-            } else if s.commit.is_none() {
-                return Err(at("a nested source needs an exact commit".into()));
             }
         }
         if !doc.sources.is_empty() && roots != 1 {
@@ -559,7 +558,7 @@ ref = "refs/heads/main"
     }
 
     #[test]
-    fn the_root_source_tracks_and_nested_sources_pin() {
+    fn the_root_source_tracks_and_a_nested_source_tracks_or_pins() {
         let text = format!(
             "{ROOT}\n[[sources]]\nid = \"ext\"\nkind = \"git\"\norigin = \"ssh://git@example.invalid/org/ext\"\nref = \"refs/heads/main\"\ncommit = \"{}\"\npath = \"base/ext\"\n",
             "a".repeat(40)
@@ -576,8 +575,12 @@ ref = "refs/heads/main"
         let floating_nested = format!(
             "{ROOT}\n[[sources]]\nid = \"ext\"\nkind = \"git\"\norigin = \"https://example.invalid/org/ext\"\nref = \"refs/heads/main\"\npath = \"ext\"\n"
         );
-        let e = Lock::parse(floating_nested.as_bytes(), false).unwrap_err();
-        assert!(e.detail.contains("needs an exact commit"), "{e}");
+        let l = Lock::parse(floating_nested.as_bytes(), false).unwrap();
+        assert_eq!(
+            l.nested()[0].commit,
+            None,
+            "a nested source without a commit tracks"
+        );
     }
 
     #[test]

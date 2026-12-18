@@ -232,6 +232,12 @@ impl Fx {
     /// Adds a nested remote `ext` with the `work` module, pins it in the lock at its head, and
     /// makes the bundle exclude its `.git`. Returns the remote and the pinned commit.
     fn add_ext(&self) -> (Remote, String) {
+        self.add_ext_with(true)
+    }
+
+    /// As `add_ext`, with a lock entry that carries the pin only when `pinned`. Without it the
+    /// nested source tracks its ref. Returns the remote and its head.
+    fn add_ext_with(&self, pinned: bool) -> (Remote, String) {
         let ext = Remote::new(self.work.path(), "ext");
         put(&ext.seed, "modules/work/module.toml", WORK);
         put(&ext.seed, "modules/work/files/profile", "work=1\n");
@@ -248,7 +254,7 @@ impl Fx {
             "dotfiles-manager.lock",
             &lock_for(&[
                 (&self.origin(), None, "."),
-                (&ext.origin(), Some(&pin), "base/ext"),
+                (&ext.origin(), pinned.then_some(pin.as_str()), "base/ext"),
             ]),
         );
         self.upstream.push("add the ext source");
@@ -945,6 +951,30 @@ fn a_change_between_preview_and_approval_is_stale_and_publishes_nothing() {
 }
 
 #[test]
+fn a_tracking_nested_ref_that_moves_after_the_preview_is_stale() {
+    let fx = Fx::new();
+    let (ext, first) = fx.add_ext_with(false);
+    fx.trust(&ext.origin());
+    let o = fx.sync_approved();
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let nested = fx.root.join("base/ext");
+    put(&ext.seed, "modules/work/files/profile", "work=2\n");
+    ext.push("second");
+    let p = fx.preview();
+    assert_eq!(code(&p), 0, "{}\n{}", stdout(&p), stderr(&p));
+    put(&ext.seed, "modules/work/files/profile", "work=3\n");
+    ext.push("third");
+    let o = fx.sync(&digest_of(&p));
+    assert_eq!(code(&o), 3, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("E_PLAN_STALE"), "{}", stderr(&o));
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), first);
+    assert_eq!(
+        fs::read_to_string(fx.h(".config/work/profile")).unwrap(),
+        "work=1\n"
+    );
+}
+
+#[test]
 fn a_fetch_that_cannot_read_its_remote_blocks_before_anything_is_published() {
     if common::is_root() {
         common::skip("root can read an unreadable remote");
@@ -1035,6 +1065,81 @@ fn an_exact_nested_pin_stays_exact_while_the_root_tracks() {
         fs::read_to_string(fx.h(".config/work/profile")).unwrap(),
         "work=local\n"
     );
+}
+
+#[test]
+fn a_nested_source_without_a_commit_follows_the_head_of_its_ref() {
+    let fx = Fx::new();
+    let (ext, first) = fx.add_ext_with(false);
+    fx.trust(&ext.origin());
+    let lock_before = fs::read(fx.upstream.seed.join("dotfiles-manager.lock")).unwrap();
+    let o = fx.sync_approved();
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(
+        s.contains(&format!("new checkout at {first} (tracking)")),
+        "{s}"
+    );
+    assert!(
+        s.contains(&format!("published: src1 new checkout at {first}")),
+        "{s}"
+    );
+    let nested = fx.root.join("base/ext");
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), first);
+    assert_eq!(
+        fs::read_to_string(fx.h(".config/work/profile")).unwrap(),
+        "work=1\n"
+    );
+    // The nested source advances upstream; the next sync moves the checkout to the new head
+    // without a change to the lock.
+    put(&ext.seed, "modules/work/files/profile", "work=2\n");
+    let second = ext.push("ext advances");
+    let o = fx.sync_approved();
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains(&format!("{first}..{second} (tracking)")), "{s}");
+    assert!(
+        s.contains(&format!("published: src1 {first}..{second}")),
+        "{s}"
+    );
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), second);
+    assert_eq!(
+        fs::read_to_string(fx.h(".config/work/profile")).unwrap(),
+        "work=2\n"
+    );
+    assert_eq!(
+        fs::read(fx.root.join("dotfiles-manager.lock")).unwrap(),
+        lock_before
+    );
+    // At the head, a repeat sync keeps it.
+    let o = fx.sync_approved();
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains(&format!("published: src1 current at {second}")),
+        "{}",
+        stdout(&o)
+    );
+    // A local commit on top of the head is kept: the source is current at it, not moved back.
+    put(&nested, "modules/work/files/profile", "work=local\n");
+    git(&nested, &["commit", "-q", "-am", "local work"]);
+    let mine = git(&nested, &["rev-parse", "HEAD"]);
+    let o = fx.sync_approved();
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains(&format!(
+            "published: src1 current at {mine} (ahead of {second})"
+        )),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), mine);
+    // An upstream commit then diverges from it: sync refuses and leaves the checkout alone.
+    put(&ext.seed, "modules/work/files/other", "x\n");
+    ext.push("ext advances again");
+    let o = fx.preview();
+    assert_eq!(code(&o), 3, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("E_CONFLICT"), "{}", stderr(&o));
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), mine);
 }
 
 #[test]

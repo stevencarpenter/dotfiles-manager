@@ -66,6 +66,8 @@ The catalogue does not enable modules. The profile selects them. Examples use ex
 
 A source lock records the content identity of each trusted bundle/module and adapter version. Module code provenance is independent of package policies such as rolling releases. Local editable source changes invalidate an old plan rather than requiring a network refresh.
 
+**Superseded in part (owner, 2026-12-18).** A nested source without `commit` tracks the head of its ref, as the root does, so the lock records the ref and origin of that source, not its content identity. The owner's public dotfiles are the trunk that an external bundle takes as a tracking `base/`; each overlay repository stays the mutable root. The sync digest and the receipt still bind the exact commits that a run publishes (DFM-91, [docs/sync.md](docs/sync.md)).
+
 ### Module
 
 A module declares `schema`, a unique `id`, supported `platforms`, `requires`, resources, and optional overrides/contributions. IDs use lowercase letters, digits, and internal hyphens; they start with a letter. The core's ID is `core`.

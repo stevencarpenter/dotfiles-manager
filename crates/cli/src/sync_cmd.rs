@@ -6,8 +6,8 @@
 //! Git runs through the bounded runner with an environment built from empty (docs/sync.md,
 //! "Fetch environment"). The staging directory is the only thing a preview writes.
 //! Publication is a fast-forward of each checkout and nothing else: never a reset, clean, stash,
-//! rebase, commit or push. A nested source is pinned to an exact commit, and the lock that holds
-//! the pin is never rewritten.
+//! rebase, commit or push. The root source tracks its ref. A nested source tracks its ref too,
+//! or is exact when the lock gives its commit; the lock is never rewritten.
 
 mod pending_copy;
 mod schedule;
@@ -205,7 +205,7 @@ struct Staged {
     /// The checkout's HEAD when the copy was taken, or `None` when the checkout does not exist
     /// yet (nested only).
     old: Option<String>,
-    /// The commit to publish: the fetched head of the root's ref, the pin of a nested source.
+    /// The commit to publish: the fetched head of the source's ref, or the pin of an exact source.
     new: String,
     /// That head or pin when the checkout already holds it under local commits; `new` is then
     /// the checkout's HEAD, which stays where it is.
@@ -225,7 +225,7 @@ impl Staged {
     }
 
     fn kind(&self) -> &'static str {
-        if self.src.is_root() {
+        if self.src.commit.is_none() {
             "tracking"
         } else {
             "exact"

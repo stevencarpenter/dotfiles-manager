@@ -166,10 +166,11 @@ in time leaves the operation pending (exit 5), never updated. Nothing is stopped
 good or uninstalled. See docs/lifecycle.md.
 
 sync fetches the sources that dotfiles-manager.lock declares ([[sources]]: the root checkout tracks
-its ref, a nested source is pinned to an exact commit) into a staging directory with an isolated git
-environment, and plans the staged composition against this machine in four scopes: configuration,
-packages (install what is missing), secrets and services (start what is not loaded). It prints the
-four plans and one sync digest that covers them and the sources. sync is the one daily command and
+its ref; a nested source tracks its ref, or stays at its commit when the lock gives one) into a
+staging directory with an isolated git environment, and plans the staged composition against this
+machine in four scopes: configuration, packages (install what is missing), secrets and services
+(start what is not loaded). It prints the four plans and one sync digest that covers them and the
+sources. sync is the one daily command and
 the only one that runs without a digest: it then plans again under the lock and refuses
 (E_PLAN_STALE) when that plan is not the printed one. -y <sync digest> is optional and pins the run
 to a plan --preview printed. Every origin needs a grant in state/grants.json first (--trust-origin
